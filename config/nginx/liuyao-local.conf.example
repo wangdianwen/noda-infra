@@ -839,9 +839,10 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
-    # A1b playground 无城市段详情 → Go（issue #91，同 prod default.conf A1b：
-    # 桶 404 不落 Go NoRoute 白名单制判例，只代理 playground 不抢桶静态分类页）
-    location ~ "^/(?:en/|zh/|zh-TW/)?places/playground/(?:[a-z0-9-]*-[0-9a-f]{12}|[0-9a-f]{12})$" {
+    # A1b 全国形态池行详情 → Go（issue #91 playground + #496/#499 attractions，
+    # 同 prod default.conf A1b：桶 404 不落 Go NoRoute 白名单制判例；分类集 =
+    # urltree.go proxyPoolCats，sha12 pass-through 说明见 prod 块注释）
+    location ~ "^/(?:en/|zh/|zh-TW/)?places/(?:attractions|playground)/(?:[a-z0-9-]*-[0-9a-f]{12}|[0-9a-f]{12})$" {
         proxy_pass http://preprod-noda-api:3014;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;

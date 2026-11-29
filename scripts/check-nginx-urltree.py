@@ -16,13 +16,19 @@ nginx default.conf 城市正则/分类组落后 —— 794 条 playground 详情
   - 城市线组: 同文件 proxyCityLines（issue #283 新增真源——A1 城市线
     alternation；2026-11-10 #283 实证漏 markets 致 sitemap 在列市场页
     三语 404，本组对账即防复发）
+  - 池行伺服分类组: 同文件 proxyPoolCats（issue #496/#499 新增真源——A1b
+    「places 无城市段详情」location 的分类 alternation；2026-11-29 实证
+    attractions 池行 canonical /places/attractions/{slug}-{uuid12} 无伺服面，
+    sitemap 在列 500×2 语种全 404，本组对账即防复发）
 
 被查面（本仓 config/nginx）：
   - conf.d/default.conf: 六处城市组（prod apex 块 A1/A2-④/A2-⑤ + noda.test
-    演练块镜像三处）+ A1 分类组（prod 与演练块两处）
+    演练块镜像三处）+ A1 分类组（prod 与演练块两处）+ A1b 池行分类组
+    （prod 与演练块两处）
   - liuyao-local.conf.example: nearby-prepred 块镜像的同类组（若文件存在）
     语义：A1 城市组 == 真源城市 + national 兜底；A2-④/⑤ 城市组 == 真源城市；
-    A1 分类组 == 真源分类白名单。集合序不敏感（nginx 正则 alternation 无序语义）。
+    A1 分类组 == 真源分类白名单；A1b 池行组 == 真源 proxyPoolCats。
+    集合序不敏感（nginx 正则 alternation 无序语义）。
 
 用法：
   NODA_APPS_DIR=/path/to/noda-apps python3 scripts/check-nginx-urltree.py
@@ -103,7 +109,15 @@ def load_truth_sets(apps_dir):
             print(f"proxyCityLines 含未解析标识符 {t}（常量定义漂移？）")
             sys.exit(1)
         lines.add(val)
-    return cities, cats, lines
+    m = re.search(r"proxyPoolCats\s*=\s*\[\]string\{([^}]*)\}", src)
+    if not m:
+        print(f"无法在 {URLTREE_GO_RELPATH} 解析 proxyPoolCats（定义漂移？）")
+        sys.exit(1)
+    pool_cats = set(re.findall(r'"([^"]+)"', m.group(1)))
+    if not pool_cats:
+        print("proxyPoolCats 为空（A1b 池行伺服面不可为空——playground #91 首批恒在）")
+        sys.exit(1)
+    return cities, cats, lines, pool_cats
 
 
 def check_set(label, line_no, actual, expected):
@@ -128,10 +142,14 @@ A1_CATEGORY_RE = re.compile(r"places\(\?:/\(\?:([a-z0-9-]+(?:\|[a-z0-9-]+)*)\)\)
 # A1 城市线组形态：)?|events|deals|hidden-gems|markets)/ —— 紧跟分类组
 # 之后的 alternation（#283 对账面：漏 markets = sitemap 在列市场页 404）
 A1_CITYLINE_RE = re.compile(r"\)\?\|([a-z][a-z-]*(?:\|[a-z][a-z-]*)*)\)/")
+# A1b 池行分类组形态：places/(?:attractions|playground)/ —— 全国形态详情
+# location（#496/#499 对账面；与 A1 分类组形态序不同——A1 是 places(?:/(?:…，
+# 本组是 places/(?:…——互不误配）。真源 urltree.go proxyPoolCats。
+A1B_POOL_RE = re.compile(r"places/\(\?:([a-z0-9-]+(?:\|[a-z0-9-]+)*)\)/")
 
 
-def check_conf(path, label, cities, cats, city_lines, min_city_hits):
-    """解析单个 conf 文件中的城市组、A1 分类组与 A1 城市线组并对账。"""
+def check_conf(path, label, cities, cats, city_lines, pool_cats, min_city_hits):
+    """解析单个 conf 文件中的城市组、A1 分类组、A1 城市线组与 A1b 池行组并对账。"""
     print(f"\n[{label}] {os.path.relpath(path, repo_root())}")
     if not os.path.isfile(path):
         fail(f"文件不存在: {path}")
@@ -139,8 +157,11 @@ def check_conf(path, label, cities, cats, city_lines, min_city_hits):
     with open(path, encoding="utf-8") as f:
         lines = f.readlines()
 
-    city_hits = cat_hits = line_hits = 0
+    city_hits = cat_hits = line_hits = pool_hits = 0
     for i, line in enumerate(lines, 1):
+        for m in A1B_POOL_RE.finditer(line):
+            check_set("A1b 池行分类组", i, set(m.group(1).split("|")), pool_cats)
+            pool_hits += 1
         is_a1 = A1_CATEGORY_RE.search(line) is not None
         if is_a1:
             lm = A1_CITYLINE_RE.search(line)
@@ -173,30 +194,35 @@ def check_conf(path, label, cities, cats, city_lines, min_city_hits):
         fail("A1 城市线组零命中（)?|线段)/ 形态漂移，守卫失明）")
     else:
         ok(f"A1 城市线组共 {line_hits} 处全部核对")
+    if pool_hits == 0:
+        fail("A1b 池行分类组零命中（places/(?:…)/ 形态漂移，守卫失明——#496 同类漏接线不可见）")
+    else:
+        ok(f"A1b 池行分类组共 {pool_hits} 处全部核对")
 
 
 def main():
     apps_dir, how = resolve_apps_dir()
-    cities, cats, city_lines = load_truth_sets(apps_dir)
+    cities, cats, city_lines, pool_cats = load_truth_sets(apps_dir)
     print("== nginx URL 树跨仓对账守卫 ==")
     print(f"noda-apps 检出({how}): {apps_dir}")
     print(f"真源城市集({len(cities)}): {','.join(sorted(cities))}")
     print(f"真源分类集({len(cats)}): {','.join(sorted(cats))}")
     print(f"真源城市线组({len(city_lines)}): {','.join(sorted(city_lines))}")
+    print(f"真源池行伺服组({len(pool_cats)}): {','.join(sorted(pool_cats))}")
 
     root = repo_root()
-    # default.conf：六处城市组（A1×2 + A2-④×2 + A2-⑤×2）+ A1 分类组×2
+    # default.conf：六处城市组（A1×2 + A2-④×2 + A2-⑤×2）+ A1 分类组×2 + A1b 池行组×2
     check_conf(os.path.join(root, "config/nginx/conf.d/default.conf"),
-               "prod 主面", cities, cats, city_lines, min_city_hits=6)
-    # liuyao 本机模板：nearby-prepred 镜像面（A1 + A2-④/⑤ = 3 处城市组 + 1 分类组）
+               "prod 主面", cities, cats, city_lines, pool_cats, min_city_hits=6)
+    # liuyao 本机模板：nearby-prepred 镜像面（A1 + A2-④/⑤ = 3 处城市组 + 1 分类组 + 1 池行组）
     check_conf(os.path.join(root, "config/nginx/liuyao-local.conf.example"),
-               "prepred 模板", cities, cats, city_lines, min_city_hits=3)
+               "prepred 模板", cities, cats, city_lines, pool_cats, min_city_hits=3)
     # liuyao-local.conf 实文件（Mac preprod nginx 真跑面，2026-11-11 #283 排查发现
     # 它落后 example 一整个 W1 同步——漏 hidden-gems/markets 双线，纳入对账防再漂）。
     # 该文件 gitignore、仅存在于实跑机本盘；CI workspace 无此文件属正常，跳过不算过（不算败）
     live_conf = os.path.join(root, "config/nginx/liuyao-local.conf")
     if os.path.exists(live_conf):
-        check_conf(live_conf, "prepred 实面", cities, cats, city_lines, min_city_hits=3)
+        check_conf(live_conf, "prepred 实面", cities, cats, city_lines, pool_cats, min_city_hits=3)
     else:
         print("[skip] prepred 实面 config/nginx/liuyao-local.conf 本机不存在（gitignore 实跑文件，CI 跳过）")
 
