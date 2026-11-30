@@ -245,15 +245,15 @@ main()
 
     # 双开关：free<60 清安全缓存 + 泳道清道夫；free<40 追加深度清单
     # （空闲 ws + dev 产物，含泳道根）；清理后 <20G 发 TG 告警
-    if [ "$free" -ge 60 ]; then
+    if [ "$free" -ge 75 ]; then
         clean_caches=0; clean_deep=0
-        log "水位健康（>=60G），无需清理"
-    elif [ "$free" -ge 40 ]; then
+        log "水位健康（>=75G），无需清理"
+    elif [ "$free" -ge 50 ]; then
         clean_caches=1; clean_deep=0
-        log "水位偏低（40-60G），执行安全缓存清单 + 泳道清道夫"
+        log "水位偏低（50-75G），执行安全缓存清单 + 泳道清道夫"
     else
         clean_caches=1; clean_deep=1
-        log "水位告急（<40G），执行深度清单（缓存 + 泳道清道夫 + 空闲工作区 + dev 构建产物）"
+        log "水位告急（<50G），执行深度清单（缓存 + 泳道清道夫 + 空闲工作区 + dev 构建产物）"
     fi
 
     [ "$clean_caches" -eq 1 ] && clean_safe_caches
