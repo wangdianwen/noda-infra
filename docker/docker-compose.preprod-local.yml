@@ -21,6 +21,10 @@ services:
     image: postgres:17.9
     container_name: preprod-postgres
     restart: unless-stopped
+    # issue#25 stale lock 自愈（2026-12-01 postmaster.pid/.s.PGSQL.*.lock 空文件
+    # crash 循环实证）：官方入口不清理残留锁，restart 恒败；前置守卫见
+    # docker/postgres-entrypoint-guard.sh 头注
+    entrypoint: ["/bin/sh", "/usr/local/bin/postgres-entrypoint-guard.sh", "postgres"]
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres_password_change_me
@@ -30,6 +34,7 @@ services:
     volumes:
       - preprod-pgdata:/var/lib/postgresql/data
       - ./init-preprod.sql:/docker-entrypoint-initdb.d/03-init-preprod.sql:ro
+      - ./postgres-entrypoint-guard.sh:/usr/local/bin/postgres-entrypoint-guard.sh:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres"]
       interval: 10s
