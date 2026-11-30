@@ -879,7 +879,9 @@ server {
     }
 
     # A2-③ news/deals 带子段（无参列表页仍走桶）
-    location ~ ^/(?:en/|zh/|zh-TW/)?(?:news|deals)/[^/]+$ {
+    # noda-apps #525：三档消费季 hub（boxing-day/black-friday/back-to-school）为
+    # 桶内静态常青页（窗外预告态），从「带子段 301 列表」规则排除放行落桶
+    location ~ ^/(?:en/|zh/|zh-TW/)?(?:news|deals)/(?!(?:boxing-day|black-friday|back-to-school)(?:/|$))[^/]+$ {
         proxy_pass http://preprod-noda-api:3014;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
