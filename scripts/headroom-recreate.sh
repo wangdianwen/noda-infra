@@ -9,8 +9,9 @@
 # 说明：
 #   - 纯透传代理，本容器不持有任何 key；客户端（ZCode provider_config.json）自带
 #     Authorization 头，本脚本无需读密钥。
-#   - HEADROOM_ALLOW_UNAUTHENTICATED_BIND=1：0.4x 版安全加固要求绑 0.0.0.0 时显式
-#     确认端口发布受限——本容器 -p 127.0.0.1:8787:8787 仅宿主回环可达，符合豁免条件。
+#   - HEADROOM_ALLOW_UNAUTHENTICATED_BIND=1：0.4x 版安全加固要求绑非回环地址时显式
+#     确认端口发布受限——本容器仅绑宿主回环 + LAN 地址 192.168.100.133
+#     （2026-12-01 用户拍板恢复 LAN 访问），不绑 0.0.0.0，不经 utun/VPN 接口暴露。
 set -euo pipefail
 
 IMAGE="${1:-headroom-proxy:0.43.1}"
@@ -21,6 +22,7 @@ docker rm -f headroom-proxy >/dev/null 2>&1 || true
 docker run -d --name headroom-proxy \
   --restart unless-stopped \
   -p 127.0.0.1:8787:8787 \
+  -p 192.168.100.133:8787:8787 \
   -e ANTHROPIC_TARGET_API_URL=https://api.z.ai/api/anthropic \
   -e OPENAI_TARGET_API_URL=https://api.z.ai/api/coding/paas/v4 \
   -e HEADROOM_TELEMETRY_ENABLED=true \
