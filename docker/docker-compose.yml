@@ -19,6 +19,10 @@ services:
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
+    # issue#25 stale lock 自愈（同 preprod）：prod 的 /var/run/postgresql 已是
+    # tmpfs（prod.yml）天然免疫 socket 锁残留，但 pgdata 卷内 postmaster.pid
+    # 空文件/stale 残留风险同款存在；守卫见 docker/postgres-entrypoint-guard.sh
+    entrypoint: ["/bin/sh", "/usr/local/bin/postgres-entrypoint-guard.sh", "postgres"]
     environment:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
@@ -27,6 +31,7 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./services/postgres/init:/docker-entrypoint-initdb.d:ro
+      - ./postgres-entrypoint-guard.sh:/usr/local/bin/postgres-entrypoint-guard.sh:ro
     networks:
       - noda-network
     healthcheck:

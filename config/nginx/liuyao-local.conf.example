@@ -2,7 +2,10 @@
 # 本机 Mac preprod nginx 配（与 prod 同构）
 # ============================================
 # 独立配置，不依赖 upstream-preprod.conf（那是给 r4s 用的）
-# 直接 proxy_pass 到 compose container/service name:port
+# proxy_pass 经 set $var 服务名 + resolver 运行时解析到 compose service name:port
+# （issue#25：禁止直写服务名 proxy_pass——nginx boot 时一次性解析并永久缓存，
+#   api 容器重建换 IP 后静态容器 Up+healthy 但全站 502，2026-12-01 事故实证；
+#   变量式 + resolver valid=10s 使 api 换 IP 十秒内自愈，无需重启本容器）
 # 三容器拆分（2026-09）：本文件挂载于 preprod-noda-static（顶替原 preprod-nginx）；
 #   upstream 指向 preprod-noda-frontend（Next.js standalone）/ preprod-noda-api（Go 多端口）
 #
@@ -255,6 +258,10 @@ server {
 
     include /etc/nginx/snippets/upstream-seaweedfs.conf;
     resolver 127.0.0.11 valid=10s ipv6=off;
+    # issue#25 上游服务名化：直写 proxy_pass 会在 nginx boot 时一次性解析并永久
+    # 缓存（api 容器重建换 IP 后本容器 Up+healthy 但全站 502，2026-12-01 事故）；
+    # 变量式走上方 resolver 运行时解析（valid=10s），api 换 IP 自愈。
+    set $preprod_liuyao_api_upstream preprod-noda-api:3007;
     include /etc/nginx/snippets/upstream-graphql.conf;
 
     # GraphQL BFF（同源反代，与 class-preprod 块同构）
@@ -278,7 +285,7 @@ server {
 
     # Go API（preprod-noda-api:3007）— /api/ 分流（起卦 SSE 流式 + share-cards）
     location /api/ {
-        proxy_pass http://preprod-noda-api:3007;
+        proxy_pass http://$preprod_liuyao_api_upstream;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -341,6 +348,8 @@ server {
 
     include /etc/nginx/snippets/upstream-seaweedfs.conf;
     resolver 127.0.0.11 valid=10s ipv6=off;
+    # issue#25 上游服务名化（机制见 liuyao 块注释）：变量式 + resolver 运行时解析
+    set $preprod_auth_api_upstream preprod-noda-api:3004;
     include /etc/nginx/snippets/upstream-graphql.conf;
 
     # GraphQL BFF（同源反代，与 class-preprod 块同构）
@@ -419,7 +428,7 @@ server {
     # /api/* → Go authapi（S5.4 切换：影子对比通过后切 noda-api；回滚改回
     # preprod-noda-frontend:3004 即回 Node）
     location /api/ {
-        proxy_pass http://preprod-noda-api:3004;
+        proxy_pass http://$preprod_auth_api_upstream;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -439,6 +448,9 @@ server {
 
     include /etc/nginx/snippets/upstream-seaweedfs.conf;
     resolver 127.0.0.11 valid=10s ipv6=off;
+    # issue#25 上游服务名化（机制见 liuyao 块注释）：变量式 + resolver 运行时解析
+    set $preprod_admin_api_upstream preprod-noda-api:3011;
+    set $preprod_snagme_api_upstream preprod-noda-api:3015;
     include /etc/nginx/snippets/upstream-graphql.conf;
 
     # GraphQL BFF（同源反代，与 class-preprod 块同构）
@@ -462,7 +474,7 @@ server {
 
     # Admin Hono API
     location /api/admin/ {
-        proxy_pass http://preprod-noda-api:3011;
+        proxy_pass http://$preprod_admin_api_upstream;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -473,7 +485,7 @@ server {
     # snagme 看板数据（admin 域集成 snagme.noda.co.nz 看板，Go snagmeapi :3015；
     # 与 prod admin 块同构）
     location /api/snagme/ {
-        proxy_pass http://preprod-noda-api:3015;
+        proxy_pass http://$preprod_snagme_api_upstream;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -628,6 +640,10 @@ server {
 
     include /etc/nginx/snippets/upstream-seaweedfs.conf;
     resolver 127.0.0.11 valid=10s ipv6=off;
+    # issue#25 上游服务名化（机制见 liuyao 块注释）：变量式 + resolver 运行时解析
+    set $preprod_noda_api_upstream preprod-noda-api:3014;
+    set $preprod_class_api_upstream preprod-noda-api:3001;
+    set $preprod_snagme_api_upstream preprod-noda-api:3015;
     include /etc/nginx/snippets/upstream-graphql.conf;
 
     # GraphQL BFF（同源反代，与 class-preprod 块同构）
@@ -648,7 +664,7 @@ server {
 
     # Nearby 快捷入口卡：静态 www 同域直连 preprod API
     location /api/nearby/ {
-        proxy_pass http://preprod-noda-api:3014;
+        proxy_pass http://$preprod_noda_api_upstream;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -658,7 +674,7 @@ server {
         proxy_read_timeout 60s;
     }
     location /api/user/ {
-        proxy_pass http://preprod-noda-api:3014;
+        proxy_pass http://$preprod_noda_api_upstream;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -668,7 +684,7 @@ server {
         proxy_read_timeout 60s;
     }
     location /api/courses {
-        proxy_pass http://preprod-noda-api:3001;
+        proxy_pass http://$preprod_class_api_upstream;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -678,7 +694,7 @@ server {
         proxy_read_timeout 60s;
     }
     location /api/recommendations/ {
-        proxy_pass http://preprod-noda-api:3001;
+        proxy_pass http://$preprod_class_api_upstream;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -691,7 +707,7 @@ server {
     # Go snagmeapi :3015（公开面仅 /showcase /recommend /listings/:id；
     # 看板数据端点已在 API 层收 requireAuth）
     location /api/snagme/ {
-        proxy_pass http://preprod-noda-api:3015;
+        proxy_pass http://$preprod_snagme_api_upstream;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -725,6 +741,8 @@ server {
 
     include /etc/nginx/snippets/upstream-seaweedfs.conf;
     resolver 127.0.0.11 valid=10s ipv6=off;
+    # issue#25 上游服务名化（机制见 liuyao 块注释）：变量式 + resolver 运行时解析
+    set $preprod_noda_api_upstream preprod-noda-api:3014;
     include /etc/nginx/snippets/upstream-graphql.conf;
 
     # zh-TW 长尾详情全退 301（#124）：postbuild 停烘 zh-TW places 详情
@@ -761,7 +779,7 @@ server {
 
     # Nearby API（preprod-noda-api:3014）
     location /api/nearby/ {
-        proxy_pass http://preprod-noda-api:3014;
+        proxy_pass http://$preprod_noda_api_upstream;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -769,7 +787,7 @@ server {
         proxy_buffering off;
     }
     location /api/user/ {
-        proxy_pass http://preprod-noda-api:3014;
+        proxy_pass http://$preprod_noda_api_upstream;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -779,7 +797,7 @@ server {
 
     # sitemap 由 Go API 动态生成（需 preprod-noda-api ≥ 0bb01b69 镜像）
     location = /sitemap.xml {
-        proxy_pass http://preprod-noda-api:3014;
+        proxy_pass http://$preprod_noda_api_upstream;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -807,7 +825,7 @@ server {
     # 与 prod nearby 块同构）：API 拉桶内壳 + 注入条目级 meta 整页返回；API 5xx 回退
     # 旧静态壳路径（@named location 防 error_page 重进代理 location 的循环）
     location ~ ^/(en|zh|zh-TW)/item/[^/]+(/|$) {
-        proxy_pass http://preprod-noda-api:3014;
+        proxy_pass http://$preprod_noda_api_upstream;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -832,7 +850,7 @@ server {
 
     # A1 城市树详情（末段 slug-id12 或纯 id12；可选分类组挂 places 段后）
     location ~ "^/(?:en/|zh/|zh-TW/)?(?:auckland|wellington|christchurch|hamilton|rotorua|tauranga|queenstown|dunedin|national)/(?:places(?:/(?:attractions|camping|markets|routes|national-parks|playground|tracks))?|events|deals|hidden-gems|markets|food)/(?:[a-z0-9-]*-[0-9a-f]{12}|[0-9a-f]{12})$" {
-        proxy_pass http://preprod-noda-api:3014;
+        proxy_pass http://$preprod_noda_api_upstream;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -843,7 +861,7 @@ server {
     # 同 prod default.conf A1b：桶 404 不落 Go NoRoute 白名单制判例；分类集 =
     # urltree.go proxyPoolCats，sha12 pass-through 说明见 prod 块注释）
     location ~ "^/(?:en/|zh/|zh-TW/)?places/(?:attractions|playground)/(?:[a-z0-9-]*-[0-9a-f]{12}|[0-9a-f]{12})$" {
-        proxy_pass http://preprod-noda-api:3014;
+        proxy_pass http://$preprod_noda_api_upstream;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -852,7 +870,7 @@ server {
 
     # A2-① 旧目录详情 /{loc}/(attractions|market|camping)/{slug} → Go 301
     location ~ ^/(?:en/|zh/|zh-TW/)?(?:attractions|market|camping)/[^/]+$ {
-        proxy_pass http://preprod-noda-api:3014;
+        proxy_pass http://$preprod_noda_api_upstream;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -861,7 +879,7 @@ server {
 
     # A2-② event/place 全族（含裸 /event、/event/{sub}/{when}、/place/{sub}）
     location ~ ^/(?:en/|zh/|zh-TW/)?(?:event|place)(?:/|$) {
-        proxy_pass http://preprod-noda-api:3014;
+        proxy_pass http://$preprod_noda_api_upstream;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -871,7 +889,7 @@ server {
     # A2-②b 场景页×5（weekend/kids/free/outdoors/settle）+岛页
     # attractions/market → Go 301（scenarioRedirects/islandRedirects 单一真源）
     location ~ ^/(?:en/|zh/|zh-TW/)?(?:weekend|kids|free|outdoors|settle|attractions|market)$ {
-        proxy_pass http://preprod-noda-api:3014;
+        proxy_pass http://$preprod_noda_api_upstream;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -882,7 +900,7 @@ server {
     # noda-apps #525：三档消费季 hub（boxing-day/black-friday/back-to-school）为
     # 桶内静态常青页（窗外预告态），从「带子段 301 列表」规则排除放行落桶
     location ~ ^/(?:en/|zh/|zh-TW/)?(?:news|deals)/(?!(?:boxing-day|black-friday|back-to-school)(?:/|$))[^/]+$ {
-        proxy_pass http://preprod-noda-api:3014;
+        proxy_pass http://$preprod_noda_api_upstream;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -892,7 +910,7 @@ server {
     # A2-④ 旧城市类型页 /{city}/(event|place) → Go 301（news/deals 新列表
     # 同 URL 由桶承接，不路由——同 prod「已知交互」）
     location ~ ^/(?:en/|zh/|zh-TW/)?(?:auckland|wellington|christchurch|hamilton|rotorua|tauranga|queenstown|dunedin)/(?:event|place)$ {
-        proxy_pass http://preprod-noda-api:3014;
+        proxy_pass http://$preprod_noda_api_upstream;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -902,7 +920,7 @@ server {
     # A2-⑤ 旧城市分类页 /{city}/{category25}（geo.go 四组 25 slug 全集；
     #    food 除外——/{city}/food 为「吃」频道城市线落桶静态，见 prod 块 ⑤ 注释 WS6 #397）
     location ~ ^/(?:en/|zh/|zh-TW/)?(?:auckland|wellington|christchurch|hamilton|rotorua|tauranga|queenstown|dunedin)/(?:family|market|music|sports|culture|free|playground|art|viewpoint|beach|garden|venues|recreation|policy|livelihood|transport|education|community|leisure|grocery|homeware|electronics|fuel|other)$ {
-        proxy_pass http://preprod-noda-api:3014;
+        proxy_pass http://$preprod_noda_api_upstream;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -948,6 +966,8 @@ server {
 
     include /etc/nginx/snippets/upstream-seaweedfs.conf;
     resolver 127.0.0.11 valid=10s ipv6=off;
+    # issue#25 上游服务名化（机制见 liuyao 块注释）：变量式 + resolver 运行时解析
+    set $preprod_comment_api_upstream preprod-noda-api:3012;
 
     # 302 Location 不绝对化（prod :81 教训同款防御）
     absolute_redirect off;
@@ -978,7 +998,7 @@ server {
 
     # API：Go commentapi（S5.4 切换；回滚改回 preprod-noda-frontend:3012 即回 Node）
     location /api/ {
-        proxy_pass http://preprod-noda-api:3012;
+        proxy_pass http://$preprod_comment_api_upstream;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
@@ -1012,6 +1032,8 @@ server {
 
     include /etc/nginx/snippets/upstream-seaweedfs.conf;
     resolver 127.0.0.11 valid=10s ipv6=off;
+    # issue#25 上游服务名化（机制见 liuyao 块注释）：变量式 + resolver 运行时解析
+    set $preprod_snagme_api_upstream preprod-noda-api:3015;
     include /etc/nginx/snippets/upstream-graphql.conf;
 
     # GraphQL BFF（同源反代，与 class-preprod 块同构）
@@ -1038,7 +1060,7 @@ server {
 
     # Go API（preprod-noda-api:3015 snagmeapi）— /api/ 分流
     location /api/ {
-        proxy_pass http://preprod-noda-api:3015;
+        proxy_pass http://$preprod_snagme_api_upstream;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
