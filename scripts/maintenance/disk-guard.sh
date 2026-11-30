@@ -123,18 +123,85 @@ clean_jenkins_workspaces()
     done
 }
 
+# -------- lane worktree janitor (level 1, 2026-11-29; storm aftermath reclaim) --------
+clean_lane_worktrees()
+{
+    log "-- lane worktree janitor (proofs: clean + merged-into-main + no-process + 2h-no-source-activity) --"
+    local repo="$PROJECT_HOME/noda-apps"
+    [ -d "$repo/.git" ] || return 0
+    local d n b
+    for base in "$PROJECT_HOME/noda-wt" "$repo/.worktrees"; do
+        [ -d "$base" ] || continue
+        for d in "$base"/*/; do
+            [ -d "$d" ] || continue
+            n=$(basename "$d")
+            if ! git -C "$repo" worktree list --porcelain 2>/dev/null | grep -qF "${d%/}"; then
+                log "  skip $n (not a registered worktree)"
+                continue
+            fi
+            b=$(git -C "$d" branch --show-current 2>/dev/null)
+            if [ -z "$b" ]; then log "  skip $n (no branch)"; continue; fi
+            if [ "$(git -C "$d" status --porcelain 2>/dev/null | wc -l | tr -d ' ')" != "0" ]; then
+                log "  skip $n (dirty: uncommitted changes)"
+                continue
+            fi
+            if [ "$(git -C "$repo" diff "main...$b" --stat 2>/dev/null | wc -l | tr -d ' ')" != "0" ]; then
+                log "  skip $n (branch ahead of main: unmerged content)"
+                continue
+            fi
+            if pgrep -f "${d%/}" >/dev/null 2>&1; then
+                log "  skip $n (process referencing it)"
+                continue
+            fi
+            if find "$d" -type f -mmin -120 -not -path "*/node_modules/*" \
+                -not -path "*/.next/*" -not -path "*/out/*" -print -quit 2>/dev/null | grep -q .; then
+                log "  skip $n (source activity within 2h)"
+                continue
+            fi
+            log "  cleanup merged idle lane: $n (branch $b kept in repo)"
+            git -C "$repo" worktree remove --force "${d%/}" >/dev/null 2>&1 || do_rm "$d"
+        done
+    done
+    git -C "$repo" worktree prune >/dev/null 2>&1 || true
+}
+
+restore_docker()
+{
+    if docker info >/dev/null 2>&1; then return 0; fi
+    local free
+    free=$(free_gb)
+    if [ "${free:-0}" -ge 6 ]; then
+        log "Docker daemon 未运行且空闲 ${free}G ≥6G，拉起 Docker Desktop 恢复服务"
+        if [ -n "$DRY_RUN" ]; then
+            log "  [dry-run] 将执行: open -a Docker"
+        else
+            open -a Docker 2>/dev/null || true
+        fi
+    else
+        log "Docker daemon 未运行，但空闲仅 ${free}G <6G，暂不拉起（防满盘再崩，待清理后下轮恢复）"
+    fi
+}
+
 # -------- dev 仓构建产物（level 1） --------
 # 12h 内有产物更新视为活跃开发中，跳过（避免打断当天验证）。
+# 2026-11-29 增：覆盖两处泳道根的 nearby/web（原仅主仓 + wt107-*）。
 clean_dev_build_outputs()
 {
     log "-- dev 构建产物（.next / out，>12h 无更新）--"
     local web out
-    for web in "$PROJECT_HOME/noda-apps/nearby/web" "$PROJECT_HOME"/wt107-*/nearby/web; do
+    local -a webs=("$PROJECT_HOME/noda-apps/nearby/web")
+    local d
+    for d in "$PROJECT_HOME/noda-apps/.worktrees"/*/nearby/web \
+             "$PROJECT_HOME/noda-wt"/*/nearby/web \
+             "$PROJECT_HOME"/wt107-*/nearby/web; do
+        [ -d "$d" ] && webs+=("$d")
+    done
+    for web in "${webs[@]}"; do
         [ -d "$web" ] || continue
         for out in "$web/.next" "$web/out"; do
             [ -e "$out" ] || continue
             if find "$out" -type f -mmin -720 -print -quit 2>/dev/null | grep -q .; then
-                log "  跳过 $out（12h 内有构建活动）"
+                log "  跳过 ${out}（12h 内有构建活动）"
                 continue
             fi
             log "  清理: $out"
@@ -172,20 +239,25 @@ main()
     log "=================================================================="
     log "disk-guard 开始: 可用 ${free}G (dry-run=${DRY_RUN:-no})"
 
-    # 双开关：free<60 清安全缓存；free<40 追加深度清单（空闲 ws + dev 产物）；
-    # 清理后 <20G 发 TG 告警
+    # Docker 恢复恒定执行（与水位无关——服务离线是独立于磁盘的损失，
+    # 但函数内部有 ≥6G 才拉起的满盘保护）
+    restore_docker
+
+    # 双开关：free<60 清安全缓存 + 泳道清道夫；free<40 追加深度清单
+    # （空闲 ws + dev 产物，含泳道根）；清理后 <20G 发 TG 告警
     if [ "$free" -ge 60 ]; then
         clean_caches=0; clean_deep=0
         log "水位健康（>=60G），无需清理"
     elif [ "$free" -ge 40 ]; then
         clean_caches=1; clean_deep=0
-        log "水位偏低（40-60G），执行安全缓存清单"
+        log "水位偏低（40-60G），执行安全缓存清单 + 泳道清道夫"
     else
         clean_caches=1; clean_deep=1
-        log "水位告急（<40G），执行深度清单（缓存 + 空闲工作区 + dev 构建产物）"
+        log "水位告急（<40G），执行深度清单（缓存 + 泳道清道夫 + 空闲工作区 + dev 构建产物）"
     fi
 
     [ "$clean_caches" -eq 1 ] && clean_safe_caches
+    [ "$clean_caches" -eq 1 ] && clean_lane_worktrees
     [ "$clean_deep" -eq 1 ] && clean_jenkins_workspaces
     [ "$clean_deep" -eq 1 ] && clean_dev_build_outputs
 
