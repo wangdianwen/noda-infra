@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- com.noda.gate-brand-weekly：品牌词/投诉信号周度监控（noda-apps issue #534）。
+       排在 com.noda.gate-weekly（周日 07:50）之后 20 分钟，避免并发抢 GSC 配额；
+       复用 website-gate 既有 SA 凭据（credentials/gsc-sa.json）与 TG 通道。
+       报告面：reports/当前周.md 追加「brand」节 + TG 推送；日志 logs/cron.log。 -->
+  <key>Label</key>
+  <string>com.noda.gate-brand-weekly</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>-c</string>
+    <string>cd $HOME/project/website-gate &amp;&amp; set -a &amp;&amp; . $HOME/project/website-gate/credentials/tg.env &amp;&amp; set +a &amp;&amp; /opt/homebrew/bin/uv run gate brand --tg --save --days 28 &gt;&gt; logs/cron.log 2&gt;&amp;1</string>
+  </array>
+  <key>StandardErrorPath</key>
+  <string>/Users/dianwenwang/project/website-gate/logs/cron.log</string>
+  <key>StandardOutPath</key>
+  <string>/Users/dianwenwang/project/website-gate/logs/cron.log</string>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>8</integer>
+    <key>Minute</key>
+    <integer>10</integer>
+    <key>Weekday</key>
+    <integer>0</integer>
+  </dict>
+</dict>
+</plist>
