@@ -779,7 +779,11 @@ _r4s_mem_available_mb()
 # 参数: $1 = mode(remote|local)  $2 = image  $3 = env_file（remote: r4s 路径 / local: 本地路径）
 # 返回: 启动命令失败返回非零（启动前先清理同名旧容器）
 # 资源配额与 docker-compose.r4s.yml / docker-compose.apps-prod.yml 保持一致：
-#   api 256m/0.5cpu、static 128m/0.25cpu
+#   api 512m/0.5cpu、static 128m/0.25cpu
+# 2026-12-05 事故：api 256m 被 Go 堆爬满（无 GOMEMLIMIT 时 GC 不感知 cgroup 上限，
+# 12-01 发版后 ~2.5 天贴顶）→ GC/换页停摆 → /graphql·sitemap·登录 OAuth callback
+# 大面积 504。api 抬 512m 并注入 GOMEMLIMIT=450MiB（贴上限前 GC 主动回收）；
+# jobs 常驻 ~19M 维持 256m 不动。
 _start_prod_api()
 {
     local mode="$1" image="$2" env_file="$3"
@@ -818,13 +822,14 @@ _start_prod_api()
             --tmpfs /app/crawler-logs:uid=1001,gid=1001,mode=0755 \
             -v /opt/noda/noda-infra/docker/volumes/ops-logs:/ops-logs:ro \
             -v $PROD_STATIC_ROOT/cdn:/data/blobstore \
-            --memory 256m \
-            --memory-reservation 64m \
+            --memory 512m \
+            --memory-reservation 128m \
             --cpus 0.5 \
             --log-driver json-file \
             --log-opt max-size=10m \
             --log-opt max-file=3 \
             --env-file $env_file \
+            -e GOMEMLIMIT=450MiB \
             --label com.docker.compose.project=noda-infra \
             --label com.docker.compose.service=noda-api \
             --label noda.service-group=apps \
@@ -858,13 +863,14 @@ _start_prod_api()
             --tmpfs /app/crawl-output:uid=1001,gid=1001,mode=0755 \
             --tmpfs /app/crawler-logs:uid=1001,gid=1001,mode=0755 \
             -v "$PROJECT_ROOT/docker/volumes/ops-logs:/ops-logs:ro" \
-            --memory 256m \
-            --memory-reservation 64m \
+            --memory 512m \
+            --memory-reservation 128m \
             --cpus 0.5 \
             --log-driver json-file \
             --log-opt max-size=10m \
             --log-opt max-file=3 \
             --env-file "$env_file" \
+            -e GOMEMLIMIT="450MiB" \
             --label "com.docker.compose.project=noda-infra" \
             --label "com.docker.compose.service=noda-api-prod" \
             --label "noda.service-group=apps" \

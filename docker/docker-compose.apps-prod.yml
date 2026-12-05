@@ -86,6 +86,8 @@ services:
       S3_BUCKET: noda-static
       # nearby 条目页 head 注入拉壳的桶（与 S3_BUCKET 同名,显式声明防漂移）
       NEARBY_STATIC_BUCKET: noda-static
+      # Go GC 感知容器内存上限（2026-12-05 事故固化，pipeline docker run 同款注入）
+      GOMEMLIMIT: 450MiB
     networks:
       noda-network:
         aliases:
@@ -100,10 +102,10 @@ services:
       resources:
         limits:
           cpus: '0.5'
-          memory: 256M
+          memory: 512M
         reservations:
           cpus: '0.1'
-          memory: 64M
+          memory: 128M
     cap_drop:
       - ALL
     read_only: true
