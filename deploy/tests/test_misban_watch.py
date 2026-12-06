@@ -242,6 +242,71 @@ def test_selfid_unknown_vendor_no_truth_fails_open(mw, ipb):
     assert misban is True and cls == "selfid-block"
 
 
+# ---- D3 政策归档第三层（2026-12-06 判例：滥用 ASN 分支）----
+# 11-28~12-06 D3 连报 11 条全在 ABUSE_ASNS（10 条 anonymous "crawler" UA 逐请求换 IP
+# 打 /images/attractions/*.webp，CF 事件流实锤全命中 datacenter-asn-block 滥用分支）。
+# 该分支 10-25 用户裁定「block 且无 UA 豁免，伪造 bot 字样也 403」——ASN 入列时归属
+# 已人工审过，逐 IP 提请复核属空转；按 ip 冷却对逐请求换 IP 的代理池无效。
+# 归档判据=规则身份（ref==DC_MARKER 或 description 前缀，镜像 apply_dc_rule 定位
+# 口径）∧ ASN ∈ ABUSE_ASNS；其余自报 UA block 路径 fail-open 仍告警。
+
+def test_selfid_block_by_abuse_asn_branch_archived(mw, ipb):
+    # 12-06 判例原型：anonymous crawler UA 逐请求换 IP 打景点图，Datacamp 出口
+    ev = {"ip": "201.25.170.73", "asn": 212238, "action": "block",
+          "source": "firewallCustom", "host": "noda.co.nz",
+          "ref": "datacenter-asn-block",
+          "ua": "Mozilla/5.0 (compatible; crawler)", "_official_ip": False}
+    assert mw.classify_event(ev, ipb) == ("policy-abuse-asn", False)
+
+
+def test_selfid_abuse_asn_adopted_rule_identity_archived(mw, ipb):
+    # 收养形态：live 规则 ref 被面板改过，description 前缀仍在（apply_dc_rule 同口径）
+    ev = {"ip": "205.188.46.218", "asn": 9009, "action": "block",
+          "source": "firewallCustom", "host": "noda.co.nz",
+          "desc": "datacenter-asn-block auto (250 ASNs + dead-hosts; x)",
+          "ua": "Mozilla/5.0 (compatible; crawler)", "_official_ip": False}
+    assert mw.classify_event(ev, ipb) == ("policy-abuse-asn", False)
+
+
+def test_selfid_abuse_asn_other_rule_still_alerts(mw, ipb):
+    # HubSpot 型 blacklist 残留：滥用 ASN 的自报 UA 撞行为封禁 ≠ ASN 分支政策执行
+    ev = {"ip": "198.20.152.220", "asn": 9009, "action": "block",
+          "source": "firewallCustom", "host": "noda.co.nz",
+          "ref": "ip-range-blacklist",
+          "ua": "HubSpot Crawler; +https://www.hubspot.com/", "_official_ip": False}
+    cls, misban = mw.classify_event(ev, ipb)
+    assert misban is True and cls == "selfid-block"
+
+
+def test_selfid_cloud_asn_dc_rule_still_alerts(mw, ipb):
+    # 大云 ASN 被 dc 规则拦到自报 UA（persist 名单/UA 豁免字样缺口）= 疑似误封，照报
+    ev = {"ip": "44.205.89.55", "asn": 16509, "action": "block",
+          "source": "firewallCustom", "host": "noda.co.nz",
+          "ref": "datacenter-asn-block",
+          "ua": "Mozilla/5.0 (compatible; OusanBot/1.0; +https://ousan.io/bot)",
+          "_official_ip": False}
+    cls, misban = mw.classify_event(ev, ipb)
+    assert misban is True and cls == "selfid-block"
+
+
+def test_selfid_abuse_asn_rule_identity_missing_fails_open(mw, ipb):
+    # 事件缺规则身份（旧事件/字段异常）→ 不凭 ASN 单独归档，fail-open 仍告警
+    ev = {"ip": "201.25.170.73", "asn": 212238, "action": "block",
+          "source": "firewallCustom", "host": "noda.co.nz",
+          "ua": "Mozilla/5.0 (compatible; crawler)", "_official_ip": False}
+    cls, misban = mw.classify_event(ev, ipb)
+    assert misban is True and cls == "selfid-block"
+
+
+def test_selfid_fake_vendor_label_wins_over_abuse_asn(mw, ipb):
+    # 假 UA 归档标签优先（更具体的诊断）：vendor ASN 不符先于滥用 ASN 分支判定
+    ev = {"ip": "201.25.170.73", "asn": 212238, "action": "block",
+          "source": "firewallCustom", "host": "noda.co.nz",
+          "ref": "datacenter-asn-block",
+          "ua": "Mozilla/5.0 (compatible; GPTBot/1.0)", "_official_ip": False}
+    assert mw.classify_event(ev, ipb) == ("policy-fakeua", False)
+
+
 # ---- decide_canary / canary_quiet_hours ----
 
 def test_canary_google_silence_threshold(mw):
@@ -399,6 +464,38 @@ def test_fetch_events_lt_pagination_and_dedup(mw, monkeypatch):
     assert seen_vars[1]["since"] == "2026-11-23T00:00:00Z"
 
 
+def test_collect_events_carries_rule_identity_and_archives(mw, ipb, monkeypatch):
+    """2026-12-06 判例管线接线：ref/description 从 GraphQL 行透传到事件项——漏传则
+    policy-abuse-asn 归档失效，退回逐 IP 告警（判例正是这条链），故打 collect_events
+    全链而非只打 classify_event；非 dc 规则的自报 UA block 同轮照旧告警"""
+    events = [
+        {"action": "block", "source": "firewallCustom",
+         "datetime": "2026-12-06T05:30:00Z", "clientIP": "201.25.170.73",
+         "clientAsn": "212238", "clientRequestHTTPHost": "noda.co.nz",
+         "clientRequestPath": "/images/attractions/scorching-bay-c4.webp",
+         "userAgent": "Mozilla/5.0 (compatible; crawler)",
+         "ref": "datacenter-asn-block"},
+        {"action": "block", "source": "firewallCustom",
+         "datetime": "2026-12-06T05:20:00Z", "clientIP": "198.20.152.220",
+         "clientAsn": "9009", "clientRequestHTTPHost": "noda.co.nz",
+         "clientRequestPath": "/a",
+         "userAgent": "HubSpot Crawler; +https://www.hubspot.com/",
+         "ref": "ip-range-blacklist"}]
+    sent = []
+    monkeypatch.setattr(ipb, "tg", lambda m: sent.append(m))
+    monkeypatch.setattr(ipb, "ZONES", ("noda.co.nz",))
+    monkeypatch.setattr(mw.urllib.request, "urlopen",
+                        lambda req, timeout=30: _FakeResp({"result": [{"id": "z1"}]}))
+    monkeypatch.setattr(mw, "fetch_events", lambda *a, **k: events)
+    state, alerts = {}, []
+    digest = mw.collect_events(ipb, "tok", 0, 1, state, alerts)
+    assert digest["counts"] == {"policy-abuse-asn": 1, "selfid-block": 1}
+    # recent 按 ts 倒序；ref 透传进事件项供报表/复核
+    assert [r["ref"] for r in digest["recent"]] == [
+        "datacenter-asn-block", "ip-range-blacklist"]
+    assert len(sent) == 1 and "198.20.152.220" in sent[0]
+
+
 def test_build_report_shape(mw, ipb):
     now = 1_800_000_000
     state = {"persist_listed": ["203.0.113.0/32"], "persist": {"x": {"last": now}},
@@ -434,6 +531,7 @@ def test_watch_actions_cover_challenges(mw):
 
 def test_events_query_has_needed_fields(mw):
     for f in ("clientIP", "userAgent", "clientRequestHTTPHost",
-              "clientRequestPath", "action", "source", "datetime"):
+              "clientRequestPath", "action", "source", "datetime",
+              "ref", "description"):          # 规则身份（12-06 滥用 ASN 分支归档判据）
         assert f in mw.EVENTS_QUERY
     assert str(mw.EVENT_PAGE_LIMIT) in mw.EVENTS_QUERY

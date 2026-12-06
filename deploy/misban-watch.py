@@ -28,6 +28,13 @@ misban-watch.py — 误封哨兵 + admin 安全报表（2026-10-26 用户需求�
   集群自动归档），ASN 对得上或缺 ASN=仍 ⚠️ 待人工复核（fail-open，证据足才
   归档）。官方段被 block 照旧实锤告警（D1 不变；UA 规则 AHREFS 段豁免同步
   上线，2026-11-28 Ahrefs HeadlessChrome 判例，ip-ban.py UA_CLAUSE/GEO_CLAUSE）。
+  ③滥用 ASN 分支归档（2026-12-06 判例，补齐 11-28 一周复查点名的第三类）——
+  dc 规则（ref/description 命中 DC_MARKER）∧ ASN ∈ ABUSE_ASNS = 10-25 用户裁定
+  「滥用 ASN 撤 UA 豁免，伪造 bot 字样也 403」的政策执行非误封 → policy-abuse-
+  asn 归档不告警；ASN 归属入列时已人工审过，逐 IP 提请复核属空转（判例：
+  anonymous "crawler" UA 逐请求换 IP 打 /images/attractions/*.webp，按 ip 冷却
+  压不住，事件数=告警数）。EVENTS_QUERY 补 ref/description 取规则身份；非 dc
+  规则/大云分支/persist 名单/缺字段 fail-open 仍告警。
 - 可靠性收口（2026-11-23 判例）：CF Free 虚增读数下原 datetime_geq 含头翻页
   会原地重复拉同一批行烧尽 EVENT_MAX 漏报（SERanking 4 事件只报 2，11-08 判例
   机制本轮实证）——fetch_events 改 datetime_lt 排他翻页 + 行级去重；D1/D3 告警
@@ -121,7 +128,7 @@ EVENTS_QUERY = """query($z: String!, $since: Time!, $lt: Time) {
     firewallEventsAdaptive(limit: %d, orderBy: [datetime_DESC],
       filter: {datetime_geq: $since, datetime_lt: $lt}) {
       action source datetime clientIP clientAsn clientCountryName
-      clientRequestHTTPHost clientRequestPath userAgent
+      clientRequestHTTPHost clientRequestPath userAgent ref description
     } } } }""" % EVENT_PAGE_LIMIT
 
 
@@ -210,7 +217,16 @@ def classify_event(ev, ipb):
     SERanking 换 IP 重报噪音归档；官方段被死站拦仍走上方 misban——豁免漂移
     才拦得到官方段，11-22 ::f4/fa 判例同型）；②vendor-ASN 真值——自报 UA 对
     照 VENDOR_ASN_TRUTH，ASN 对不上=伪装假身份归档（伪装本该拦），对得上或
-    缺 ASN=fail-open 仍告警待人工复核。"""
+    缺 ASN=fail-open 仍告警待人工复核。
+    D3 政策归档第三层（2026-12-06 判例）：滥用 ASN 分支——dc 规则（DC_MARKER）的
+    ABUSE 分支按 10-25 用户裁定「block 且无 UA 豁免，伪造 bot 字样也 403」，自报
+    UA 被它拦=政策执行非误封；ASN 入列时归属已人工审过，逐 IP 提请复核属空转
+    （判例：anonymous "crawler" UA 逐请求换 IP 打景点图，事件数=告警数，按 ip
+    冷却压不住）。归档判据=规则身份（ref==DC_MARKER 或 description 前缀，镜像
+    ip-ban.apply_dc_rule 定位口径——收养的 live 规则 ref 可不同）∧ ASN ∈
+    ABUSE_ASNS；非 dc 规则（blacklist 残留=HubSpot 型/hotlink/UA 规则/geo）、
+    大云分支与 persist 名单（行为派生非 ASN 裁定）、缺规则身份/ASN 一律 fail-open
+    仍告警。"""
     if ev.get("_official_ip"):
         u = (ev.get("ua") or "").lower()
         if (any(marker in u for marker in POLICY_CHALLENGE_UAS)
@@ -230,6 +246,12 @@ def classify_event(ev, ipb):
                     if asn not in truths:
                         return "policy-fakeua", False
                     break
+        # ③滥用 ASN 分支（2026-12-06 判例）：只在「dc 规则 ∧ ABUSE ASN」双证齐时
+        # 归档——ASN 单证不归档（blacklist 残留等其余路径靠规则身份区分）
+        if (asn in ipb.ABUSE_ASNS
+                and (str(ev.get("ref") or "") == ipb.DC_MARKER
+                     or str(ev.get("desc") or "").startswith(ipb.DC_MARKER))):
+            return "policy-abuse-asn", False
         return "selfid-block", True
     return cls, False
 
@@ -548,6 +570,9 @@ def collect_events(ipb, cf_token, since, now, state, alerts):
                     "country": ev.get("clientCountryName"),
                     "host": host, "path": (ev.get("clientRequestPath") or "")[:120],
                     "ua": (ev.get("userAgent") or "")[:120],
+                    # 规则身份（2026-12-06 滥用 ASN 分支归档判据；Free 版实测可用）
+                    "ref": ev.get("ref") or "",
+                    "desc": (ev.get("description") or "")[:100],
                     "_official_ip": official}
             cls, misban = classify_event(item, ipb)
             item.pop("_official_ip", None)

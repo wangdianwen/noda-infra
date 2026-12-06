@@ -122,6 +122,34 @@ apex `/sw.js`，UA 截断显示 Chrome Linux）——拉完整 GraphQL userAgent
 D3 加两层政策归档（死站 + vendor-ASN 真值，见变更记录 2026-11-28 七）。
 
 ## 变更记录
+### 2026-12-06（misban-watch D3 第三层政策归档：滥用 ASN 分支——anonymous "crawler" UA 逐请求换 IP 连报）
+11-28 两层归档部署后 D3 仍连报：11-28~12-06 共 11 条全部落在 ABUSE_ASNS（0 真误封），
+12-06 当日 5 条（16:50–18:30 NZT 四连，用户反馈刷屏）。判例本体：UA=`Mozilla/5.0
+(compatible; crawler)`（无厂商/无 URL/无联系方式的泛化自报，公开 UA 库归 unidentified
+scraper），逐请求换 IP（9 事件 9 IP）打 noda.co.nz/images/attractions/*.webp，出口 6 个
+滥用 ASN（212238 Datacamp×3/62874 Web2Objects×2/9009 M247×2/11798 Ace/46635
+AviationAI/18779 EGIHosting）。CF 事件流实锤（firewallEventsAdaptive 补拉 ref/
+description，Free 版实测可用）：近 72h 9 条 block 全部命中 `datacenter-asn-block`
+（dc 规则），边缘 403，80h 源站日志该 UA 0 条=防线有效、零漏达。
+
+根因两层：①**D3 归类缺口**——11-28 归档只写了死站与 vendor-ASN 两层，一周复查里同样
+点名「政策一致」的 ABUSE ASN 类没落代码；滥用分支 10-25 用户裁定「block 且无 UA
+豁免，伪造 bot 字样也 403」，自报 UA 被它拦=政策执行，ASN 入列时归属已人工审过，
+「请人工复核 ASN 归属」逐 IP 提请属空转；②**冷却失效**——`misban-d3:<ip>|<source>`
+按 ip 维度，对逐请求换 IP 的代理池无效（11-23 DuckAssistBot 486 出口同型教训），
+事件数=告警数。
+
+修复（仅 misban-watch，拦截面零变化）：`classify_event` 加第三层 `policy-abuse-asn`
+——规则身份（ref==DC_MARKER 或 description 前缀，镜像 `apply_dc_rule` 定位口径）∧
+ASN ∈ ABUSE_ASNS → 归档不告警；EVENTS_QUERY 补 `ref description`，collect_events
+透传进事件项。**fail-open 边界不放松**：缺规则身份/ASN、非 dc 规则（blacklist 残留=
+HubSpot 型/hotlink/UA 规则/geo）、大云分支与 persist 名单（行为派生非 ASN 裁定）
+全部照旧 ⚠️ 告警；policy-fakeua 标签优先级不变。真实数据回放（部署前，72h 两 zone
+4544 条 block 事件新旧分类器对照）：恰好 9 条 selfid-block→policy-abuse-asn，其余
+4535 条分类逐条一致，shuotong.wang 零变化。
+部署：commit push → r4s git pull → cp misban-watch.py 到 /mnt/mmc1-4/System/Scripts/ →
+单跑验证。测试 237 绿（+7）。
+
 ### 2026-11-28 七（Ahrefs HeadlessChrome 判例：UA 规则收编+AHREFS 段豁免、geo 豁免镜像、misban-watch D3 政策归档两层）
 一周误封复查（11-21~11-28，26 条告警）定案三件事。判例本体：misban-watch D1 报的
 9 条「Ahrefs 官方段实锤」全是 Ahrefs Site Audit JS 渲染器（HeadlessChrome/155 UA，
