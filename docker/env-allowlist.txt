@@ -180,9 +180,12 @@ XHS_DATA_DIR
 #   crawl-nearby worker 旋钮非容器启动必需）：
 #   NEARBY_EVENT_POOL_PLATFORM（事件池定向源，默认 aucklandlibraries）、
 #   NEARBY_EVENT_POOL_LIMIT（单轮上限，默认 200）、
+#   NEARBY_EVENT_POOL_APPLY（#582 eventpool-reassign 实写开关，默认空=dry-run
+#   只出报表；=1 才实写。一次性任务旋钮非容器启动必需，与上方同型）、
 #   NEARBY_PLACE_EXPAND_CATEGORY（place 扩图类别，category_slugs 首键）、
 #   NEARBY_PLACE_EXPAND_LIMIT（单轮行数，默认 100）、
 #   NEARBY_PLACE_EXPAND_LLM_LIMIT（LLM 调用上限，默认 600/轮）。
+NEARBY_EVENT_POOL_APPLY
 NEARBY_EVENT_POOL_LIMIT
 NEARBY_EVENT_POOL_PLATFORM
 NEARBY_PLACE_EXPAND_CATEGORY
