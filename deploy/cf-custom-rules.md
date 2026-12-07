@@ -43,6 +43,12 @@ geo-crawl 新基建扩张；15169=Google proper、396982=GCP。层级保护不�
 `/etc/noda/ip-ban.env`（marker `/etc/noda/geo-enforce-flipped` 防重放）；翻后漂移
 自动拉回 canonical、缺失自动重建（继承 hotlink 自愈语义）。回滚=删 env 行。
 
+#### Cache Rules（http_request_cache_settings 阶段，noda.co.nz；2026-12-08 起）
+
+| 描述 | action | 维护方 |
+|---|---|---|
+| swjs-cache-bypass：`(http.host eq "noda.co.nz" and http.request.uri.path eq "/sw.js")` | set_cache_settings（Bypass cache） | deploy/cf-swjs-cache-rule.py 托管（#27；**待建**——建立前本阶段为空=全默认，10-25 盘点口径不变；runbook 见变更记录 2026-12-08） |
+
 ### shuotong.wang（3 条）
 
 | # | 描述 | action | 维护方 |
@@ -122,6 +128,50 @@ apex `/sw.js`，UA 截断显示 Chrome Linux）——拉完整 GraphQL userAgent
 D3 加两层政策归档（死站 + vendor-ASN 真值，见变更记录 2026-11-28 七）。
 
 ## 变更记录
+
+### 2026-12-08（noda-infra#27：/sw.js Cache Rule 旁路——CF 默认 Browser Cache TTL 4h 改写 no-cache，SW 发版换代即时性受损）
+
+**诊断链路**（改写者=Cloudflare，origin 无辜）：
+
+1. prod 实测（#566 验收观察项）：`curl -sI https://noda.co.nz/sw.js` →
+   `cache-control: max-age=14400`、`cf-cache-status: REVALIDATED`。
+2. origin 已合规：同套 nginx 配置的 preprod（nearby-preprod.noda.co.nz，无 CF 层）
+   同 ETag（`6b15e883-1b35`）响应 `Cache-Control: no-cache`——apex 块 location / →
+   seaweedfs-nearby-static snippet → `add_header Cache-Control $nearby_cache_control`，
+   /sw.js 落 nearby.map.conf 的 default 分支（红线头注释即本口径，noda-apps#566 契约）。
+3. 改写机制：`.js` 在 CF 默认可边缘缓存扩展名列表（无需 Cache Everything）；origin 头
+   **不含 max-age** 时，zone Browser Cache TTL（默认 4h=14400s）被盖上**浏览器侧**
+   Cache-Control。对照实验：`/_next/static/*` origin `max-age=31536000, immutable`
+   原样透传（HIT、age>4h 实证不夹逼）——唯独 sw.js 被改，是因为 no-cache 无 max-age。
+   cache_settings 阶段 API 盘点 not_found（无任何缓存规则，与 10-25 全量 review 一致）
+   → 全默认行为，「规则缺失」即根因。
+4. 影响：浏览器 4h 内直接用本地 sw.js 副本、零请求 → SW 新版本发布后最长 4h 才开始
+   被更新检查，拖慢 noda-apps#566 修复（去 4s 导航超时）到达全部用户。
+
+**修法**：`http_request_cache_settings` 阶段单条 bypass 规则（精确路径，其余静态零影响）：
+
+- expression: `(http.host eq "noda.co.nz" and http.request.uri.path eq "/sw.js")`
+- action: `set_cache_settings`，action_parameters: `[{"cache": false}]`
+
+旁路后 CF 不缓存该路径，origin `no-cache` 原样到浏览器（cf-cache-status: DYNAMIC，
+与 HTML 同路径）→ 浏览器每次导航回源校验 SW 脚本，发版即时换代；sw.js ~7KB，
+逐次回源负载可忽略。nginx 侧零改动（origin 本就正确，勿加冗余 location）。
+
+**runbook（二选一）**：
+
+- 面板：noda.co.nz zone → Caching → Cache Rules → Create rule：name
+  `swjs-cache-bypass`，匹配 `Hostname eq noda.co.nz AND URI Path equals /sw.js`，
+  Then **Cache eligibility: Bypass cache**。
+- API：CF_BAN_API_TOKEN 仅 WAF 域授权、对 cache 阶段 403（2026-12-08 实证）——
+  doppler noda/prd 建 `CF_CACHE_API_TOKEN`（权限 Zone.Cache Rules:Edit + Zone:Read）
+  后 `python3 deploy/cf-swjs-cache-rule.py ensure`（幂等；verify/delete/--dry-run
+  同脚本，token 解析顺序见脚本 docstring）。
+
+**回滚**：`python3 deploy/cf-swjs-cache-rule.py delete`（或面板删规则）。
+
+**验收（#27 AND 门）**：`curl -sI https://noda.co.nz/sw.js | grep -iE "cache-control|cf-cache-status"`
+→ `cache-control: no-cache` 且 `cf-cache-status: DYNAMIC`（不再 14400/REVALIDATED）。
+
 ### 2026-12-06（misban-watch D3 第三层政策归档：滥用 ASN 分支——anonymous "crawler" UA 逐请求换 IP 连报）
 11-28 两层归档部署后 D3 仍连报：11-28~12-06 共 11 条全部落在 ABUSE_ASNS（0 真误封），
 12-06 当日 5 条（16:50–18:30 NZT 四连，用户反馈刷屏）。判例本体：UA=`Mozilla/5.0
@@ -468,4 +518,8 @@ for z in m.ZONES:
     for r in m.get_rules(cf, zid):
         print(z, "|", r.get("description", "")[:80], "|", r.get("action"), "| enabled:", r.get("enabled"))
 PYEOF
+# sw.js 缓存口径（#27）：期望 cache-control: no-cache 且 cf-cache-status: DYNAMIC
+curl -sI https://noda.co.nz/sw.js | grep -iE 'cache-control|cf-cache-status'
+# cache 阶段规则盘点（CF_CACHE_API_TOKEN 就绪后；token 缺权时走面板核对）
+python3 /mnt/mmc1-4/System/Scripts/cf-swjs-cache-rule.py verify
 ```
