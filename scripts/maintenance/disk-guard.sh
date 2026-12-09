@@ -165,6 +165,32 @@ clean_lane_worktrees()
     git -C "$repo" worktree prune >/dev/null 2>&1 || true
 }
 
+# -------- 完工班次产物清理（2026-12-10 增） --------
+# Jenkinsfile 卫生步骤在下一班 Build 开头才清上一班产物；轮换槽位若长期
+# 不被再次调度，产物（单班实测 nearby/web/.next 14G + out 4.4G）可滞留数日。
+# 本函数对「无进程引用」的槽位即时清理产物（保留 node_modules/checkout/
+# @tmp 密钥目录），与卫生步骤语义一致、时机提前。
+clean_finished_build_products()
+{
+    log "-- finished build products (slots without live process) --"
+    [ -d "$JENKINS_WS_ROOT" ] || return 0
+    local ws t
+    for ws in "$JENKINS_WS_ROOT"/ws-*; do
+        [ -d "$ws" ] || continue
+        case "$(basename "$ws")" in *@tmp*) continue ;; esac
+        if pgrep -f "jenkins/noda-apps/$(basename "$ws")" >/dev/null 2>&1; then
+            continue
+        fi
+        for t in "$ws"/noda-apps/*/web/.next "$ws"/noda-apps/*/web/out \
+                 "$ws"/noda-apps/e2e/playwright-report "$ws"/noda-apps/e2e/test-results \
+                 "$ws"/noda-apps/e2e/coverage; do
+            [ -d "$t" ] || continue
+            log "  cleanup $(basename "$ws"): ${t#$JENKINS_WS_ROOT/}"
+            do_rm "$t"
+        done
+    done
+}
+
 restore_docker()
 {
     if docker info >/dev/null 2>&1; then return 0; fi
@@ -259,6 +285,7 @@ main()
     [ "$clean_caches" -eq 1 ] && clean_safe_caches
     [ "$clean_caches" -eq 1 ] && clean_lane_worktrees
     [ "$clean_deep" -eq 1 ] && clean_jenkins_workspaces
+    [ "$clean_deep" -eq 1 ] && clean_finished_build_products
     [ "$clean_deep" -eq 1 ] && clean_dev_build_outputs
 
     if [ "$clean_caches" -eq 1 ]; then
