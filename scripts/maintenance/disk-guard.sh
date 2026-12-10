@@ -34,7 +34,9 @@ DRY_RUN=""
 [ "${1:-}" = "--dry-run" ] && DRY_RUN="1"
 
 LOG_FILE="${HOME}/Library/Logs/noda-disk-guard.log"
-JENKINS_WS_ROOT="${HOME}/.jenkins/noda-apps"
+# NODA_GUARD_JENKINS_WS_ROOT 可覆盖（fixture 测试用，生产留空走默认路径）
+JENKINS_WS_ROOT="${NODA_GUARD_JENKINS_WS_ROOT:-${HOME}/.jenkins/noda-apps}"
+JENKINS_URL="${JENKINS_URL:-http://localhost:8080}"
 PROJECT_HOME="${HOME}/Project"
 
 log()  { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
@@ -68,6 +70,22 @@ do_rm()
 docker_build_running()
 {
     pgrep -f "docker build" >/dev/null 2>&1 || pgrep -f "docker.*buildx" >/dev/null 2>&1
+}
+
+# Jenkins noda-apps 有 in-flight 班次（含停在 Human Approval 审批门的等待态）→ 真。
+# #1743 判例（2026-12-10）：审批门等待中的班次无任何进程引用，pgrep 判活失明，
+# 产物被完工班次清理后 Deploy Prod 哨兵缺失 FAILURE。API building=true 覆盖全部
+# 等待态；API 不可达时按「可能有班次」处理（fail-closed——晚清一轮无损，误清
+# 直接打挂发版）。
+jenkins_build_in_flight()
+{
+    local resp
+    resp=$(curl -fsS --max-time 5 \
+        "$JENKINS_URL/job/noda-apps/api/json?tree=builds%5Bbuilding%5D%7B0,5%7D" 2>/dev/null) || {
+        log "  Jenkins API 不可达，保守按有 in-flight 班次处理"
+        return 0
+    }
+    printf '%s' "$resp" | grep -q '"building":true'
 }
 
 # -------- 安全缓存清单（level 2 起跑） --------
@@ -170,15 +188,36 @@ clean_lane_worktrees()
 # 不被再次调度，产物（单班实测 nearby/web/.next 14G + out 4.4G）可滞留数日。
 # 本函数对「无进程引用」的槽位即时清理产物（保留 node_modules/checkout/
 # @tmp 密钥目录），与卫生步骤语义一致、时机提前。
+#
+# #1743 判例补丁（2026-12-10）：两层防审批门竞态——
+#   ① 全局：Jenkins API building=true（含审批门等待态）→ 整函数跳过；
+#   ② 单槽：.noda-locks-<build> 部署锁登记文件构建早期即创建、班次结束清理，
+#      6.5h 内新鲜 = 班次仍可能停在审批门（GATE_WAIT_TOTAL=6h 上限 + 余量）。
 clean_finished_build_products()
 {
     log "-- finished build products (slots without live process) --"
     [ -d "$JENKINS_WS_ROOT" ] || return 0
-    local ws t
+    if jenkins_build_in_flight; then
+        log "  跳过（Jenkins 有 in-flight 班次，含审批门等待态）"
+        return 0
+    fi
+    local ws t lockreg fresh_lock
     for ws in "$JENKINS_WS_ROOT"/ws-*; do
         [ -d "$ws" ] || continue
         case "$(basename "$ws")" in *@tmp*) continue ;; esac
         if pgrep -f "jenkins/noda-apps/$(basename "$ws")" >/dev/null 2>&1; then
+            continue
+        fi
+        fresh_lock=""
+        for lockreg in "$ws"/.noda-locks-*; do
+            [ -e "$lockreg" ] || continue
+            if [ -z "$(find "$lockreg" -mmin +390 -print 2>/dev/null)" ]; then
+                fresh_lock=1
+                break
+            fi
+        done
+        if [ -n "$fresh_lock" ]; then
+            log "  跳过 $(basename "$ws")（.noda-locks 标记 6.5h 内活跃，班次或停在审批门）"
             continue
         fi
         for t in "$ws"/noda-apps/*/web/.next "$ws"/noda-apps/*/web/out \
