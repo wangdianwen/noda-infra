@@ -78,7 +78,11 @@ pipeline {
                 // 静态产物构建。近 9 班实测 9.5~12.4m，20m 封顶留 ~8m 余量；
                 // 2026-11-07 由 45m 收紧——#1264 网络挂死 38min 实证需更早止损
                 // （外层 curl 已另加 max-time 300 根修，超时层是最后防线）
-                timeout(time: 20, unit: 'MINUTES')
+                // 2026-12-12 上调 30m：目录扩容后 nearby 静态班实测 .next 14G +
+                // out 6.8G（23022 页 + 8500+ 图），SSG 生成 3.5m + 导出 ~5m，
+                // 20m 已在 #1764/#1767 两班吃穿（盘面健康时也逼近上限）；
+                // #1264 形态的挂死止损仍由 30m 兜底。
+                timeout(time: 30, unit: 'MINUTES')
             }
             steps {
                 // ⓪ Workspace 卫生（2026-11-08）：4 槽位轮换 + node_modules 常驻设计下，
@@ -510,9 +514,15 @@ pipeline {
                         # 快照为基准，下次构建全量重建 out/ + 清单，指纹随之再生）。
                         # 放在 post always 兜底：失败 / stg-only / 审批超时的运行也回收。
                         # .next 不在此处（构建前 pipeline 已整删换确定性全量，见 #356）。
+                        # 2026-12-12 修订：.next 纳入 post always 回收——原「构建前整删」
+                        # 设计只覆盖成功班的确定性重建，失败班（ENOSPC/timeout 中断）
+                        # 会把 14G 级 .next 滞留槽位到下一班才开始回收；#594 批16 发版
+                        # 链（#1764-#1769 六连败）实证该滞留放大了盘面击穿连锁。
+                        # .next 与 out 同为可再生构建产物，失败班结束后即无用。
                         echo "🧹 回收静态产物 out/ ..."
                         for d in class/web www/web admin/web nearby/web comment auth; do
                             rm -rf "$WORKSPACE/noda-apps/$d/out"
+                            rm -rf "$WORKSPACE/noda-apps/$d/.next"
                         done
                     '''
                 }
