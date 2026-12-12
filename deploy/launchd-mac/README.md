@@ -12,7 +12,7 @@ launchd 的 plist 是普通文件、可版本管理）。r4s 侧仍走 `deploy/c
 | com.noda.container-update-check | 周日 04:00 | 容器镜像自动更新 v2（漂浮 tag pull+recreate+健康验证，失败才 TG）+ r4s 心跳；r4s 侧同款周日 04:30（root cron 错峰） | ~/Library/Logs/noda-container-update.log |
 | com.noda.gate-ga4 | 周日 07:50 | GA4 周读数+行为习惯段（28d）--tg --save | website-gate/logs/cron.log |
 | com.noda.gate-check | 周日 08:00 | website-gate 全四门+TG+git 提交推送 | website-gate/logs/cron.log |
-| com.noda.disk-guard | 每天 07:10 | 磁盘阈值守卫 + r4s 心跳 | ~/Library/Logs/noda-disk-guard.log |
+| com.noda.disk-guard | 每小时 | 磁盘阈值守卫（#29：两级水位告警 <15G 预警 / <8G 告警 + failed 槽位深清）+ r4s 心跳 | ~/Library/Logs/noda-disk-guard.log |
 | com.noda.headroom-liveness | 每 5 分钟 | headroom-proxy 存活看门狗（自愈+TG 告警） | ~/.config/headroom/ |
 | com.noda.hindsight-llm-watchdog | 每天 03/09/15/21 | hindsight LLM 配额看门狗（zai 429/402 降级自愈） | hindsight 容器 env 切换 |
 | com.noda.gate-bot-watch | 每天 08:00 | website-gate bot_watch（dc 规则残余监测） | website-gate/logs/bot-watch.log |

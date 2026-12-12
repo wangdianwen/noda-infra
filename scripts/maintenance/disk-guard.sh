@@ -11,7 +11,16 @@
 #   FREE >= 60G   level 0  仅记录 + 心跳
 #   40G <= FREE < 60G  level 2  安全缓存清单
 #   FREE <  40G   level 1  安全清单 + Jenkins 空闲工作区 + dev 构建产物
-#   FREE <  20G   追加 TG 告警（website-gate tg.env，与 container-update-check 同款）
+#   （水位告警 2026-12-13 起由两级水位告警取代旧 <20G 单级，见下）
+#
+# issue #29 扩展（2026-12-13，ENOSPC 三连遗留）：
+#   AC① 水位两级告警：avail <15G 预警 / <8G 告警，TG 走既有 website-gate 通道，
+#       同级 6h 冷却 + 升级即报 + 恢复通知；取代旧「清理后 <20G 单级告警」。
+#       清理前/后各评估一次（升级即时可见）
+#   AC② failed 槽位深清：终态 FAILURE/ABORTED 的 ws-N 回收可再生残留
+#       （node_modules/web/.next/web/out/e2e 截图等），三重门（终态/判活/静默+锁）
+#   调度已从每日 07:10 改为每小时（deployed plist 2026-12-01 起实际为
+#   StartInterval 3600，仓内 plist 本次同步收编，心跳描述 hourly）
 #
 # 红线（永不触碰，2026-10-25/27 清理纪要与保留规则）：
 #   - docker volume prune（dangling 卷 jenkins-gocache/jenkins-gomodcache 是
@@ -25,7 +34,6 @@
 # 用法：disk-guard.sh [--dry-run]
 # 心跳：脚本恒 exit 0，由 cron 行按退出码 hb ok/fail（同 container-update-check）。
 # 日志：~/Library/Logs/noda-disk-guard.log（超 5MB 自动截尾）
-# cron：10 7 * * *  （见 deploy 变更记录 / crontab -l）
 # ============================================
 
 set -uo pipefail
@@ -38,6 +46,14 @@ LOG_FILE="${HOME}/Library/Logs/noda-disk-guard.log"
 JENKINS_WS_ROOT="${NODA_GUARD_JENKINS_WS_ROOT:-${HOME}/.jenkins/noda-apps}"
 JENKINS_URL="${JENKINS_URL:-http://localhost:8080}"
 PROJECT_HOME="${HOME}/Project"
+
+# ---- issue #29 AC① 水位两级阈值（env 可覆盖，供实测触发用；生产默认 15/8）----
+WATERMARK_WARN_GB="${NODA_WATERMARK_WARN_GB:-15}"
+WATERMARK_CRIT_GB="${NODA_WATERMARK_CRIT_GB:-8}"
+WATERMARK_STATE_FILE="${HOME}/Library/Logs/noda-disk-watermark.state"
+WATERMARK_COOLDOWN_SEC="${NODA_WATERMARK_COOLDOWN_SEC:-21600}"   # 同级 6h 冷却
+# Jenkins builds 查询缓存（每轮取一次，供槽位终态判定复用）
+JENKINS_BUILDS_CACHE=""
 
 log()  { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 
@@ -230,6 +246,123 @@ clean_finished_build_products()
     done
 }
 
+# -------- failed/aborted 班次槽位深清（issue #29 AC②，2026-12-13） --------
+# #28 缺口补位：clean_finished_build_products 受全局 in-flight 门约束——长班次/
+# 审批门等待窗口内（最长 6.5h），失败槽位的残留完全无人回收（2026-12-13 #1777
+# ws-1 内 20G 失败残留判例）。本函数改按「槽位级」判定，与全局 in-flight 解耦。
+# 轮换口径 BUILD_NUMBER%4 定槽位归属（2026-12-13 经 Jenkins 控制台日志对
+# #1776-#1780 逐班实证），Jenkins builds API 一次拉取全场 build 终态缓存复用。
+# 三重门（AND，任一不过=该槽位本轮不清）：
+#   ① 终态：该槽位最新 build ∈ {FAILURE, ABORTED}；API 不可达=fail-closed
+#      全函数跳过（同 #1743 判例口径：误清直接打挂发版，宁错过勿误删）
+#   ② 判活：无进程引用该槽 ws-N/noda-apps 路径（精确到 noda-apps 子路径——
+#      r4s:5001 反向隧道长驻进程命令行含 ws-N@tmp 密钥路径，不算对 ws 本体的
+#      引用，2026-12-13 实证）
+#   ③ 静默：30min 无文件活动 + .noda-locks-* 无 6.5h 内新鲜登记（审批门竞态
+#      防护，同 clean_finished_build_products）
+# 回收清单（可再生）：根 node_modules、.turbo/.swc、web/.next、web/out、
+# e2e/{node_modules,gui-test-screenshots,playwright-report,test-results,coverage}。
+# 红线（不删）：.git 克隆、源码与 public 资产、.noda-* 台账/锁、.superpowers、
+# @tmp（r4s 隧道密钥）、shared/（stg 静态根 9.2G 在役）。SUCCESS 等其他终态
+# 不清（ws-3 #1779 SUCCESS 判例：AND 门宁严勿宽，留给完工清理由 #28 承担）。
+fetch_jenkins_builds_cache()
+{
+    local resp
+    resp=$(curl -fsS --max-time 5 \
+        "$JENKINS_URL/job/noda-apps/api/json?tree=builds%5Bnumber,building,result%5D%7B0,20%7D" 2>/dev/null) || return 1
+    printf '%s' "$resp" | grep -q '"number":' || return 1
+    JENKINS_BUILDS_CACHE="$resp"
+    return 0
+}
+
+jenkins_slot_latest_state()   # $1=槽位号; stdout: BUILDING|SUCCESS|FAILURE|ABORTED|UNSTABLE|UNKNOWN
+{
+    local slot="$1"
+    [ -n "$JENKINS_BUILDS_CACHE" ] || { echo UNKNOWN; return; }
+    printf '%s' "$JENKINS_BUILDS_CACHE" | sed 's/},{/}\n{/g' | awk -v slot="$slot" '
+        {
+            if (match($0, /"number":[0-9]+/)) {
+                n = substr($0, RSTART + 9, RLENGTH - 9) + 0
+                if (n % 4 == slot) {
+                    if ($0 ~ /"building":true/) print "BUILDING"
+                    else if (match($0, /"result":"[A-Z]+"/)) print substr($0, RSTART + 10, RLENGTH - 11)
+                    else print "UNKNOWN"
+                    exit
+                }
+            }
+        }'
+}
+
+clean_failed_slot_products()
+{
+    log "-- failed/aborted 槽位深清（终态 FAILURE/ABORTED 的 ws，#29 策略）--"
+    [ -d "$JENKINS_WS_ROOT" ] || return 0
+    if ! fetch_jenkins_builds_cache; then
+        log "  跳过（Jenkins builds API 不可达，fail-closed）"
+        return 0
+    fi
+    local ws slot state fresh_lock lockreg t target sz freed_mb
+    for ws in "$JENKINS_WS_ROOT"/ws-*/; do
+        [ -d "$ws" ] || continue
+        ws="${ws%/}"
+        case "$(basename "$ws")" in
+            *@tmp*|*@2*) continue ;;
+        esac
+        [[ "$(basename "$ws")" =~ ^ws-[0-9]+$ ]] || continue
+        slot="${ws##*/ws-}"; slot="${slot%/}"
+        state=$(jenkins_slot_latest_state "$slot")
+        case "$state" in
+            FAILURE|ABORTED) ;;
+            BUILDING)
+                log "  跳过 $(basename "$ws")（槽位最新 build 在跑）"
+                continue ;;
+            *)
+                log "  跳过 $(basename "$ws")（槽位最新终态=${state}，非失败终态不清）"
+                continue ;;
+        esac
+        if pgrep -f "jenkins/noda-apps/$(basename "$ws")/noda-apps" >/dev/null 2>&1; then
+            log "  跳过 $(basename "$ws")（有进程引用 noda-apps 路径）"
+            continue
+        fi
+        if find "$ws" -type f -mmin -30 -print -quit 2>/dev/null | grep -q .; then
+            log "  跳过 $(basename "$ws")（30min 内有文件活动）"
+            continue
+        fi
+        fresh_lock=""
+        for lockreg in "$ws"/.noda-locks-*; do
+            [ -e "$lockreg" ] || continue
+            if [ -z "$(find "$lockreg" -mmin +390 -print 2>/dev/null)" ]; then
+                fresh_lock=1
+                break
+            fi
+        done
+        if [ -n "$fresh_lock" ]; then
+            log "  跳过 $(basename "$ws")（.noda-locks 6.5h 内活跃，班次或停审批门）"
+            continue
+        fi
+        freed_mb=0
+        for t in "$ws"/noda-apps/node_modules \
+                 "$ws"/noda-apps/.turbo "$ws"/noda-apps/.swc \
+                 "$ws"/noda-apps/*/web/.next "$ws"/noda-apps/*/web/out \
+                 "$ws"/noda-apps/e2e/node_modules \
+                 "$ws"/noda-apps/e2e/gui-test-screenshots \
+                 "$ws"/noda-apps/e2e/playwright-report \
+                 "$ws"/noda-apps/e2e/test-results \
+                 "$ws"/noda-apps/e2e/coverage; do
+            [ -e "$t" ] || continue
+            sz=$(du -sk "$t" 2>/dev/null | awk '{print $1}')
+            log "  深清 $(basename "$ws")（槽位终态 ${state}）: ${t#"$JENKINS_WS_ROOT"/}（$(( ${sz:-0} / 1024 ))MB）"
+            do_rm "$t"
+            freed_mb=$(( freed_mb + ${sz:-0} / 1024 ))
+        done
+        if [ "$freed_mb" -gt 0 ]; then
+            log "  $(basename "$ws") 深清完成，回收约 ${freed_mb}MB"
+        else
+            log "  $(basename "$ws") 无可回收残留（终态 ${state}）"
+        fi
+    done
+}
+
 restore_docker()
 {
     if docker info >/dev/null 2>&1; then return 0; fi
@@ -275,6 +408,69 @@ clean_dev_build_outputs()
     done
 }
 
+# -------- 水位两级告警（issue #29 AC①，2026-12-13） --------
+# level: 0 健康 / 1 预警（avail < WARN_GB）/ 2 告警（avail < CRIT_GB）。
+# 通知走既有 TG 通道（website-gate tg.env）。状态机（state 文件记 last_level/
+# last_sent）：级别升级立即报；同级按 WATERMARK_COOLDOWN_SEC 冷却；恢复健康发
+# 恢复通知并清状态。取代旧「清理后 <20G 单级告警」（阈值语义以 #29 AC① 为准：
+# <15Gi 预警 / <8Gi 告警）。dry-run 只打印不实发、不写状态。
+watermark_level()
+{
+    local free="$1"
+    if [ "${free:-0}" -lt "$WATERMARK_CRIT_GB" ]; then echo 2
+    elif [ "${free:-0}" -lt "$WATERMARK_WARN_GB" ]; then echo 1
+    else echo 0
+    fi
+}
+
+watermark_alert()   # $1=free_gb  $2=phase 标签（清理前/清理后）
+{
+    local free="$1" phase="$2" level last_level last_sent now need
+    level=$(watermark_level "$free")
+    now=$(date +%s)
+    last_level=0; last_sent=0
+    if [ -f "$WATERMARK_STATE_FILE" ]; then
+        # shellcheck disable=SC1090
+        . "$WATERMARK_STATE_FILE" 2>/dev/null || true
+        case "${last_level:-0}" in 0|1|2) ;; *) last_level=0 ;; esac
+        case "${last_sent:-0}" in *[!0-9]*|"") last_sent=0 ;; esac
+    fi
+    if [ "$level" -eq 0 ]; then
+        if [ "${last_level:-0}" -ne 0 ]; then
+            log "水位恢复: 可用 ${free}G (>= ${WATERMARK_WARN_GB}G)，发送恢复通知"
+            tg_alert "✅ Mac mini 磁盘水位恢复: 可用 ${free}G（预警阈值 ${WATERMARK_WARN_GB}G）。[$phase]"
+            [ -n "$DRY_RUN" ] || rm -f "$WATERMARK_STATE_FILE"
+        fi
+        return 0
+    fi
+    need=0
+    if [ ! -f "$WATERMARK_STATE_FILE" ]; then
+        need=1    # 首次（无状态文件）
+    elif [ "$level" -gt "$last_level" ]; then
+        need=1    # 升级即时
+    elif [ "$level" -eq "$last_level" ] && [ $((now - last_sent)) -ge "$WATERMARK_COOLDOWN_SEC" ]; then
+        need=1    # 同级冷却期满
+    fi
+    if [ "$need" -eq 0 ]; then
+        log "水位 level $level 持续（可用 ${free}G），同级冷却中（$((WATERMARK_COOLDOWN_SEC / 3600))h）"
+        return 0
+    fi
+    if [ "$level" -eq 2 ]; then
+        log "🚨 水位告警(level 2): 可用 ${free}G < ${WATERMARK_CRIT_GB}G"
+        tg_alert "🚨 Mac mini 磁盘告急: 仅剩 ${free}G（告警阈值 ${WATERMARK_CRIT_GB}G）。[$phase] disk-guard 深清已执行仍不足，请人工介入检查大项（Docker.raw / seaweedfs / Jenkins ws / 系统数据）。"
+    else
+        log "⚠️ 水位预警(level 1): 可用 ${free}G < ${WATERMARK_WARN_GB}G"
+        tg_alert "⚠️ Mac mini 磁盘水位预警: 可用 ${free}G（预警阈值 ${WATERMARK_WARN_GB}G）。[$phase] disk-guard 将按水位执行深度清理。"
+    fi
+    if [ -n "$DRY_RUN" ]; then
+        log "  [dry-run] 不写告警状态文件"
+    else
+        mkdir -p "$(dirname "$WATERMARK_STATE_FILE")"
+        printf 'last_level=%s\nlast_sent=%s\n' "$level" "$now" > "$WATERMARK_STATE_FILE"
+    fi
+    return 0
+}
+
 # -------- TG 告警（同 deploy/container-update-check.sh 的 mac 分支） --------
 tg_alert()
 {
@@ -308,6 +504,9 @@ main()
     # 但函数内部有 ≥6G 才拉起的满盘保护）
     restore_docker
 
+    # AC① 水位两级告警：清理前评估（升级即时可见；恢复也在此检测）
+    watermark_alert "$free" "清理前"
+
     # 双开关：free<60 清安全缓存 + 泳道清道夫；free<40 追加深度清单
     # （空闲 ws + dev 产物，含泳道根）；清理后 <20G 发 TG 告警
     if [ "$free" -ge 75 ]; then
@@ -323,6 +522,8 @@ main()
 
     [ "$clean_caches" -eq 1 ] && clean_safe_caches
     [ "$clean_caches" -eq 1 ] && clean_lane_worktrees
+    # AC② failed 槽位深清：恒跑（自带三重门，健康水位也保持失败残留不滞留）
+    clean_failed_slot_products
     [ "$clean_deep" -eq 1 ] && clean_jenkins_workspaces
     [ "$clean_deep" -eq 1 ] && clean_finished_build_products
     [ "$clean_deep" -eq 1 ] && clean_dev_build_outputs
@@ -330,10 +531,9 @@ main()
     if [ "$clean_caches" -eq 1 ]; then
         free=$(free_gb)
         log "清理后可用: ${free}G"
-        if [ "${free:-0}" -lt 20 ]; then
-            log "清理后仍 <20G，发送 TG 告警"
-            tg_alert "⚠️ Mac mini 磁盘告急: 仅剩 ${free}G（阈值 20G）。disk-guard 已执行深度清理仍不足，请人工介入检查大项（Docker.raw / seaweedfs / 系统数据）。"
-        fi
+        # AC①：清理后复评（残留风险；升级如 1→2 立即报，同级受冷却约束）。
+        # 取代旧「清理后 <20G 单级告警」（2026-12-13 #29 AC① 两级阈值起）。
+        watermark_alert "$free" "清理后"
     fi
 
     log "disk-guard 结束"

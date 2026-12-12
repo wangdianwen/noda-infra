@@ -13,18 +13,13 @@
 	<array>
 		<string>/bin/bash</string>
 		<string>-c</string>
-		<string>cd $HOME/project/noda-infra &amp;&amp; exec sh scripts/maintenance/disk-guard.sh &gt;&gt; $HOME/Library/Logs/noda-disk-guard.log 2&gt;&amp;1 &amp;&amp; ssh -o BatchMode=yes r4s 'docker exec -u nodaops noda-ops /app/backup/hb.sh ok mac:disk-guard "daily 07:10"' || ssh -o BatchMode=yes r4s 'docker exec -u nodaops noda-ops /app/backup/hb.sh fail mac:disk-guard "daily 07:10"'</string>
+		<string>cd $HOME/project/noda-infra &amp;&amp; exec sh scripts/maintenance/disk-guard.sh &gt;&gt; $HOME/Library/Logs/noda-disk-guard.log 2&gt;&amp;1 &amp;&amp; ssh -o BatchMode=yes r4s 'docker exec -u nodaops noda-ops /app/backup/hb.sh ok mac:disk-guard "hourly"' || ssh -o BatchMode=yes r4s 'docker exec -u nodaops noda-ops /app/backup/hb.sh fail mac:disk-guard "hourly"'</string>
 	</array>
 	<key>StandardErrorPath</key>
 	<string>/Users/dianwenwang/Library/Logs/noda-disk-guard.log</string>
 	<key>StandardOutPath</key>
 	<string>/Users/dianwenwang/Library/Logs/noda-disk-guard.log</string>
-	<key>StartCalendarInterval</key>
-	<dict>
-		<key>Hour</key>
-		<integer>7</integer>
-		<key>Minute</key>
-		<integer>10</integer>
-	</dict>
+	<key>StartInterval</key>
+	<integer>3600</integer>
 </dict>
 </plist>
