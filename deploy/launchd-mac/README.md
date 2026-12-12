@@ -10,8 +10,7 @@ launchd 的 plist 是普通文件、可版本管理）。r4s 侧仍走 `deploy/c
 | com.noda.gate-probe | 每天 05:30 | website-gate 探针（零凭据） | website-gate/logs/cron.log |
 | com.noda.gate-digest | 每天 06:30 | website-gate 日报 --tg --llm | website-gate/logs/cron.log |
 | com.noda.container-update-check | 周日 04:00 | 容器镜像自动更新 v2（漂浮 tag pull+recreate+健康验证，失败才 TG）+ r4s 心跳；r4s 侧同款周日 04:30（root cron 错峰） | ~/Library/Logs/noda-container-update.log |
-| com.noda.gate-ga4 | 周日 07:50 | GA4 周读数+行为习惯段（28d）--tg --save | website-gate/logs/cron.log |
-| com.noda.gate-check | 周日 08:00 | website-gate 全四门+TG+git 提交推送 | website-gate/logs/cron.log |
+| com.noda.gate-weekly | 周日 07:50 | website-gate 周任务合并单件：GA4 周读数+行为习惯段（28d）--tg --save → 全四门 check --tg → git 提交推送（2026-11-11 部署位由 gate-ga4/gate-check 两件合并而来，#30 按在役形态收敛入库） | website-gate/logs/cron.log |
 | com.noda.disk-guard | 每小时 | 磁盘阈值守卫（#29：两级水位告警 <15G 预警 / <8G 告警 + failed 槽位深清）+ r4s 心跳 | ~/Library/Logs/noda-disk-guard.log |
 | com.noda.headroom-liveness | 每 5 分钟 | headroom-proxy 存活看门狗（自愈+TG 告警） | ~/.config/headroom/ |
 | com.noda.hindsight-llm-watchdog | 每天 03/09/15/21 | hindsight LLM 配额看门狗（zai 429/402 降级自愈） | hindsight 容器 env 切换 |
@@ -21,7 +20,7 @@ launchd 的 plist 是普通文件、可版本管理）。r4s 侧仍走 `deploy/c
 
 `reeval-timers/` 下是带日期的一次性复评提醒（TG 通知 noda-apps issue 数据窗到期），火过即失效，仅存档不复用。
 
-07:50/08:00 的时间差是有意的：ga4 落盘的报告由 check 的 git 提交顺带入库，错峰避免同分钟 git 竞争。
+07:50/08:00 双件错峰的原设计（ga4 落盘报告由 check 的 git 提交顺带入库）已于 2026-11-11 在部署位合并为单件 com.noda.gate-weekly（07:50 串行 ga4→check→git 推送，同分钟 git 竞争随之消失）；#30（2026-12-13）按在役形态收敛入库。
 
 ## 操作
 
