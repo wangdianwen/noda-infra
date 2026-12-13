@@ -139,6 +139,10 @@ except Exception:
 fi
 
 # ---- 采样 ----
+# 同一班次可能被采样多次（日志是追加的）：记下本次运行的起始行，汇总只算本次的行，
+# 否则会把上一次的读数混进来（#1786 的日志里出现过「最低 0G」来自上一轮）。
+start_lines=0
+[ -f "$OUT" ] && start_lines=$(wc -l < "$OUT" | tr -d ' ')
 # 「读不到」= 空输出或 API_ERR。空输出绝不能当成「班次已结束」：#1786 盘满时
 # describe 输出为空，被误判为结束，量了一次半截槽位就退出了（判例，2026-12-13）。
 api_err() { [ -z "$1" ] || [ "$1" = API_ERR ]; }
@@ -187,11 +191,11 @@ done
 log "班次 #${BUILD} 结束: ${state}"
 
 # ---- 汇总（只统计采样行）----
-awk '/ avail=/{ n++
+tail -n "+$(( start_lines + 1 ))" "$OUT" | awk '/ avail=/{ n++
     v=$3; sub(/avail=/,"",v); sub(/G/,"",v); v+=0
     if (n==1 || v<mn) mn=v; if (n==1 || v>mx) mx=v
     s=$4; sub(/swapUsed=/,"",s); sub(/M/,"",s); s+=0; if (s>sw) sw=s
     f=$6; sub(/fseventsd=/,"",f); sub(/M/,"",f); f+=0; if (f>fs) fs=f
   }
-  END { if (n) printf "汇总: 采样 %d 行 | avail 最低 %dG 最高 %dG | swapUsed 峰值 %dM | fseventsd 常驻内存峰值 %dM\n", n, mn, mx, sw, fs }' "$OUT" | tee -a "$OUT"
+  END { if (n) printf "汇总: 采样 %d 行 | avail 最低 %dG 最高 %dG | swapUsed 峰值 %dM | fseventsd 常驻内存峰值 %dM\n", n, mn, mx, sw, fs }' | tee -a "$OUT"
 exit 0
