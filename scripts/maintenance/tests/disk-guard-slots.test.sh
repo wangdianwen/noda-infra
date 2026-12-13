@@ -15,7 +15,9 @@
 #       锁登记新鲜与过期、取模不一致与过渡期（双取模并集仍保护在途槽位）、
 #       builds 解析失败、Jenkins 接口不可达、溢出工作区 ws-N@K（主槽位被占时
 #       Jenkins 分配的一次性目录：所在槽位有在途班次则保留，否则整体回收，
-#       @tmp 不动）。
+#       @tmp 不动）、与主仓平级的泳道 noda-apps-wt-*（陈旧构建产物回收；空置泳道
+#       回收及其四道安全门：在册 / 干净 / 已并入 / 无进程；--dry-run 不动手）、
+#       「裸变量名紧跟非 ASCII 字符」静态扫描（bash 会把它读成未定义变量并中断）。
 #
 # 验证守卫本身是否真在拦截：把被测脚本换成修复前的版本（如
 #   git show <旧提交>:scripts/maintenance/disk-guard.sh > /tmp/old.sh; 本脚本 /tmp/old.sh
@@ -31,10 +33,12 @@ SCRIPT="${1:-$HERE/../disk-guard.sh}"
 [ -f "$SCRIPT" ] || { echo "找不到 disk-guard.sh: $SCRIPT" >&2; exit 2; }
 
 S="$(mktemp -d /tmp/dg-slots.XXXXXX)"
+S="$(cd "$S" && pwd -P)"            # 物理路径：/tmp 是符号链接，git 登记的是真实路径
 PORT="$(python3 -c "import socket; s=socket.socket(); s.bind(('127.0.0.1', 0)); print(s.getsockname()[1])")"
 API_PID=""
 stop_api() { [ -n "$API_PID" ] && kill "$API_PID" 2>/dev/null; wait "$API_PID" 2>/dev/null; API_PID=""; }
-trap 'stop_api; rm -rf "$S"' EXIT
+BUSY=""
+trap 'stop_api; [ -z "$BUSY" ] || kill "$BUSY" 2>/dev/null; rm -rf "$S"' EXIT
 
 export HOME="$S/home"; mkdir -p "$HOME"
 export JENKINS_URL="http://127.0.0.1:$PORT"
@@ -84,6 +88,10 @@ gone() { [ ! -e "$S/ws/$1" ]; }
 O=""   # 输出断言用全局变量，避免 heredoc / 管道子壳
 has()    { grep -q -- "$1" <<<"$O"; }
 hasnot() { ! grep -q -- "$1" <<<"$O"; }
+PH="$S/home/Project"                # 泳道相关断言相对 ~/Project 的替身
+exp()   { [ -e "$PH/$1" ]; }
+gonep() { [ ! -e "$PH/$1" ]; }
+G="git -c user.email=t@t -c user.name=t"
 
 # 字段顺序贴近真实 Jenkins 响应
 REAL='{"_class":"org.jenkinsci.plugins.workflow.job.WorkflowJob","builds":[{"_class":"org.jenkinsci.plugins.workflow.job.WorkflowRun","building":true,"number":1787},{"_class":"org.jenkinsci.plugins.workflow.job.WorkflowRun","building":false,"number":1786,"result":"FAILURE"},{"_class":"org.jenkinsci.plugins.workflow.job.WorkflowRun","building":false,"number":1785,"result":"FAILURE"},{"_class":"org.jenkinsci.plugins.workflow.job.WorkflowRun","building":false,"number":1784,"result":"SUCCESS"}]}'
@@ -95,6 +103,17 @@ echo "$REAL" > "$S/real.json"; echo "$BAD" > "$S/bad.json"; echo "$REAL2" > "$S/
 . "$S/lib.sh"
 # 注意：变量后紧跟全角括号必须写 ${var}，否则 bash 会把括号并进变量名（set -u 下报未定义）
 echo "被测脚本: ${SCRIPT}（默认 WS_SLOTS=${WS_SLOTS}）"
+
+# bash 的坑（本文件与 disk-guard.sh 各踩过一次，2026-12-13）：变量名后紧跟全角字符时，
+# bash 会把该字符并进变量名（$n（分支 → 读未定义的 n（分支），set -u 下整段中断；
+# bash -n 查不出来）。这里静态扫描被测脚本，发现即判失败。
+if grep -n -E '\$[A-Za-z_][A-Za-z0-9_]*[^ -~[:space:]]' "$SCRIPT" | grep -q .; then
+    fail=$((fail+1))
+    echo "  FAIL  被测脚本里有「裸变量名紧跟非 ASCII 字符」（会读成未定义变量并中断）:"
+    grep -n -E '\$[A-Za-z_][A-Za-z0-9_]*[^ -~[:space:]]' "$SCRIPT" | cut -c1-150 | sed 's/^/        /'
+else
+    pass=$((pass+1)); echo "  PASS  被测脚本没有「裸变量名紧跟非 ASCII 字符」"
+fi
 
 echo; echo "【夹具自检】路径表达式与夹具文件必须先对上，否则后面的断言无意义"
 seed
@@ -239,6 +258,59 @@ chkno "输出 fail-closed"                  'has "fail-closed" && ex "$OV"'
 echo; echo "【场景 I】没有溢出目录时静默返回（每小时恒跑，不刷日志）"
 seed
 chkno "无输出"                            '[ -z "$O" ]'
+
+echo; echo "【场景 J】与主仓平级的泳道 noda-apps-wt-*：超过 12h 的 dev 构建产物要清，新鲜的不动"
+LJ="noda-apps-wt-999-x/nearby/web"
+mk "$PH/$LJ/.next/server/app/a.rsc"; mk "$PH/$LJ/.next/types/routes.d.ts"; mk "$PH/$LJ/out/en.html"; mk "$PH/$LJ/src/app.tsx"
+touch -t "$(date -v-13H +%Y%m%d%H%M)" "$PH/$LJ/.next/server/app/a.rsc" "$PH/$LJ/.next/types/routes.d.ts"
+chk "夹具：.next 超过 12h、out 是新的" 'exp "'"$LJ"'/.next/server/app/a.rsc" && exp "'"$LJ"'/out/en.html"'
+O=$(DRY_RUN=1 clean_dev_build_outputs 2>&1)
+chk "dry-run：什么都没删"            'exp "'"$LJ"'/.next/server/app/a.rsc"'
+O=$(DRY_RUN="" clean_dev_build_outputs 2>&1)
+chk "超过 12h 的 .next 已清"          'gonep "'"$LJ"'/.next"'
+chk "12h 内的 out 保留"               'exp "'"$LJ"'/out/en.html"'
+chk "源码保留"                        'exp "'"$LJ"'/src/app.tsx"'
+
+echo; echo "【场景 K】泳道清道夫覆盖 noda-apps-wt-*：判据不变，只回收已并入且干净、空置的泳道"
+# 夹具：主仓 main，四个目录——已并入且空置 / 已并入但 2h 内有改动 / 未并入 / 没在 git 登记的普通目录。
+# 泳道里的文件都要提交：未跟踪文件会让泳道被判为「有未提交改动」，测不到后面的判据。
+R="$PH/noda-apps"
+gc() { $G -C "${GCW:-$R}" "$@" || { fail=$((fail+1)); echo "  FAIL  git 夹具步骤失败: git $*"; }; }
+$G init -q -b main "$R" || { fail=$((fail+1)); echo "  FAIL  git 夹具步骤失败: git init"; }   # init 前目录还不存在，不能走 -C
+gc commit -q --allow-empty -m base
+gc worktree add -q -b issue-merged "$PH/noda-apps-wt-990-merged"
+mk "$PH/noda-apps-wt-990-merged/nearby/web/src/lane990.tsx"; GCW="$PH/noda-apps-wt-990-merged" gc add -A; GCW="$PH/noda-apps-wt-990-merged" gc commit -q -m lane990; unset GCW
+gc merge -q --ff-only issue-merged
+gc worktree add -q -b issue-fresh "$PH/noda-apps-wt-992-fresh"
+mk "$PH/noda-apps-wt-992-fresh/nearby/web/src/lane992.tsx"; GCW="$PH/noda-apps-wt-992-fresh" gc add -A; GCW="$PH/noda-apps-wt-992-fresh" gc commit -q -m lane992; unset GCW
+gc merge -q --ff-only issue-fresh
+gc worktree add -q -b issue-busy "$PH/noda-apps-wt-994-busy"                    # 已并入、干净、空闲，但有进程在用
+mk "$PH/noda-apps-wt-994-busy/nearby/web/src/lane994.tsx"; GCW="$PH/noda-apps-wt-994-busy" gc add -A; GCW="$PH/noda-apps-wt-994-busy" gc commit -q -m lane994; unset GCW
+gc merge -q --ff-only issue-busy
+gc worktree add -q -b issue-open "$PH/noda-apps-wt-991-open"
+mk "$PH/noda-apps-wt-991-open/nearby/web/src/lane991.tsx"; GCW="$PH/noda-apps-wt-991-open" gc add -A; GCW="$PH/noda-apps-wt-991-open" gc commit -q -m wip; unset GCW
+mkdir -p "$PH/noda-apps-wt-993-plain/nearby/web"; mk "$PH/noda-apps-wt-993-plain/nearby/web/src/a.tsx"
+find "$PH/noda-apps-wt-990-merged" "$PH/noda-apps-wt-991-open" "$PH/noda-apps-wt-993-plain" "$PH/noda-apps-wt-994-busy" -type f -exec touch -t "$(date -v-3H +%Y%m%d%H%M)" {} +
+# 起一个命令行里带该泳道路径的进程（守卫靠 pgrep -f 判活）
+# 注意不能用 sh -c 'sleep 300' 路径：macOS 的 sh 会把自己直接替换成 sleep，路径参数就丢了
+sh -c 'while :; do sleep 1; done' "$PH/noda-apps-wt-994-busy" & BUSY=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -f "$PH/noda-apps-wt-994-busy" >/dev/null && break; sleep 0.2; done
+chk "夹具自检：990 已并入且干净"      '[ -z "$($G -C "$PH/noda-apps-wt-990-merged" status --porcelain)" ] && [ -z "$($G -C "$R" diff main...issue-merged --stat)" ]'
+chk "夹具自检：992 已并入、干净、但文件是新的" '[ -z "$($G -C "$R" diff main...issue-fresh --stat)" ] && find "$PH/noda-apps-wt-992-fresh" -type f -mmin -120 -print -quit | grep -q .'
+chk "夹具自检：991 领先 main"         '[ -n "$($G -C "$R" diff main...issue-open --stat)" ]'
+chk "夹具自检：994 已并入、干净、且有进程引用" '[ -z "$($G -C "$R" diff main...issue-busy --stat)" ] && pgrep -f "$PH/noda-apps-wt-994-busy" >/dev/null'
+chk "夹具自检：993 不是登记的 worktree" '! $G -C "$R" worktree list --porcelain | grep -qF noda-apps-wt-993-plain'
+O=$(DRY_RUN=1 clean_lane_worktrees 2>&1)
+[ -n "${DG_DEBUG:-}" ] && printf '%s\n' "$O"
+chk "dry-run：什么都没删（--dry-run 曾真的移除泳道）" 'exp noda-apps-wt-990-merged/nearby/web/src/lane990.tsx && has "将移除已并入的空置泳道: noda-apps-wt-990-merged"'
+O=$(DRY_RUN="" clean_lane_worktrees 2>&1)
+chk "已并入、干净、空置的泳道被回收"   'gonep noda-apps-wt-990-merged && has "cleanup merged idle lane: noda-apps-wt-990-merged"'
+chk "已并入但 2h 内有改动的泳道保留"   'exp noda-apps-wt-992-fresh/nearby/web/src/lane992.tsx && has "skip noda-apps-wt-992-fresh (source activity within 2h)"'
+chk "未并入的泳道保留"                'exp noda-apps-wt-991-open/nearby/web/src/lane991.tsx && has "skip noda-apps-wt-991-open (branch ahead of main: unmerged content)"'
+chk "已并入但有进程在用的泳道保留"      'exp noda-apps-wt-994-busy/nearby/web/src/lane994.tsx && has "skip noda-apps-wt-994-busy (process referencing it)"'
+chk "没在 git 登记的同名目录保留"      'exp noda-apps-wt-993-plain/nearby/web/src/a.tsx && has "skip noda-apps-wt-993-plain (not a registered worktree)"'
+chk "被回收泳道的分支仍留在仓库里"     '$G -C "$R" rev-parse --verify -q issue-merged >/dev/null'
+kill "$BUSY" 2>/dev/null; wait "$BUSY" 2>/dev/null; BUSY=""
 
 echo; printf '结果: %d 通过, %d 失败\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

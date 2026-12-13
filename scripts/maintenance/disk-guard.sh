@@ -175,38 +175,52 @@ clean_lane_worktrees()
     log "-- lane worktree janitor (proofs: clean + merged-into-main + no-process + 2h-no-source-activity) --"
     local repo="$PROJECT_HOME/noda-apps"
     [ -d "$repo/.git" ] || return 0
-    local d n b
+    local d n b base i
+    local -a lanes=()
     for base in "$PROJECT_HOME/noda-wt" "$repo/.worktrees"; do
         [ -d "$base" ] || continue
-        for d in "$base"/*/; do
-            [ -d "$d" ] || continue
-            n=$(basename "$d")
-            if ! git -C "$repo" worktree list --porcelain 2>/dev/null | grep -qF "${d%/}"; then
-                log "  skip $n (not a registered worktree)"
-                continue
-            fi
-            b=$(git -C "$d" branch --show-current 2>/dev/null)
-            if [ -z "$b" ]; then log "  skip $n (no branch)"; continue; fi
-            if [ "$(git -C "$d" status --porcelain 2>/dev/null | wc -l | tr -d ' ')" != "0" ]; then
-                log "  skip $n (dirty: uncommitted changes)"
-                continue
-            fi
-            if [ "$(git -C "$repo" diff "main...$b" --stat 2>/dev/null | wc -l | tr -d ' ')" != "0" ]; then
-                log "  skip $n (branch ahead of main: unmerged content)"
-                continue
-            fi
-            if pgrep -f "${d%/}" >/dev/null 2>&1; then
-                log "  skip $n (process referencing it)"
-                continue
-            fi
-            if find "$d" -type f -mmin -120 -not -path "*/node_modules/*" \
-                -not -path "*/.next/*" -not -path "*/out/*" -print -quit 2>/dev/null | grep -q .; then
-                log "  skip $n (source activity within 2h)"
-                continue
-            fi
-            log "  cleanup merged idle lane: $n (branch $b kept in repo)"
-            git -C "$repo" worktree remove --force "${d%/}" >/dev/null 2>&1 || do_rm "$d"
-        done
+        for d in "$base"/*/; do [ -d "$d" ] && lanes+=("$d"); done
+    done
+    # 与主仓平级的泳道 noda-apps-wt-*（2026-12-13 #1786 判例：三个泳道在 18:16-18:44
+    # 各装了约 3G 的 node_modules，班次间隙的余量因此从约 35G 掉到 30G；守卫此前不认
+    # 这个命名，既不清它们的构建产物，也不清已并入的空置泳道）。判据不变。
+    for d in "$PROJECT_HOME"/noda-apps-wt-*/; do [ -d "$d" ] && lanes+=("$d"); done
+    # 按下标遍历：bash 3.2 在 set -u 下展开空数组会报未定义
+    for ((i = 0; i < ${#lanes[@]}; i++)); do
+        d="${lanes[$i]}"
+        n=$(basename "$d")
+        if ! git -C "$repo" worktree list --porcelain 2>/dev/null | grep -qF "${d%/}"; then
+            log "  skip $n (not a registered worktree)"
+            continue
+        fi
+        b=$(git -C "$d" branch --show-current 2>/dev/null)
+        if [ -z "$b" ]; then log "  skip $n (no branch)"; continue; fi
+        if [ "$(git -C "$d" status --porcelain 2>/dev/null | wc -l | tr -d ' ')" != "0" ]; then
+            log "  skip $n (dirty: uncommitted changes)"
+            continue
+        fi
+        if [ "$(git -C "$repo" diff "main...$b" --stat 2>/dev/null | wc -l | tr -d ' ')" != "0" ]; then
+            log "  skip $n (branch ahead of main: unmerged content)"
+            continue
+        fi
+        if pgrep -f "${d%/}" >/dev/null 2>&1; then
+            log "  skip $n (process referencing it)"
+            continue
+        fi
+        if find "$d" -type f -mmin -120 -not -path "*/node_modules/*" \
+            -not -path "*/.next/*" -not -path "*/out/*" -print -quit 2>/dev/null | grep -q .; then
+            log "  skip $n (source activity within 2h)"
+            continue
+        fi
+        # dry-run 必须真的不动手：此前 git worktree remove 不受 DRY_RUN 约束（只有兜底的
+        # do_rm 看这个开关），--dry-run 检查时会真的移除已并入的空置泳道。
+        # 2026-12-13 由 tests/disk-guard-slots.test.sh 场景 K 抓到。
+        if [ -n "$DRY_RUN" ]; then
+            log "  [dry-run] 将移除已并入的空置泳道: ${n}（分支 ${b} 保留）"
+            continue
+        fi
+        log "  cleanup merged idle lane: $n (branch $b kept in repo)"
+        git -C "$repo" worktree remove --force "${d%/}" >/dev/null 2>&1 || do_rm "$d"
     done
     git -C "$repo" worktree prune >/dev/null 2>&1 || true
 }
@@ -478,6 +492,7 @@ clean_dev_build_outputs()
     local d
     for d in "$PROJECT_HOME/noda-apps/.worktrees"/*/nearby/web \
              "$PROJECT_HOME/noda-wt"/*/nearby/web \
+             "$PROJECT_HOME"/noda-apps-wt-*/nearby/web \
              "$PROJECT_HOME"/wt107-*/nearby/web; do
         [ -d "$d" ] && webs+=("$d")
     done
