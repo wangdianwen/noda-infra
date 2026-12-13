@@ -2612,6 +2612,15 @@ pipeline_build_static_artifacts()
         return 1
     fi
 
+    # noda-infra#32：导出完成后 .next/server（nearby 实测 9-13G，.rsc/.html 的导出
+    # 中间副本）与 .next/cache 即无用——后续 Test / 审批门（最长 6h）/ 发布 /
+    # rebuild_preprod 只用 out/，原设计却要躺到班次 post always 才回收。此处即时
+    # 回收：.next 14G + out 约 10G 两份独立副本，班次驻留的构建产物从约 24G 降到
+    # 约 10G（只剩 out/）。
+    # 只删 server/ 与 cache/：.next/types（72K）必须保留——next-env.d.ts 直接
+    # import 其 routes.d.ts / root-params.d.ts，删了会让 Test 阶段 typecheck 报错。
+    rm -rf "$web_dir/.next/server" "$web_dir/.next/cache"
+
     # 产物指纹 + 逐文件清单（2026-09-30 rclone 化底账）：
     #   .noda-artifact-hash: "<git-sha> <tree-hash> <count>" → 同 sha+count 整段跳过
     #   .noda-manifest:      "<sha>  <./path>" 每文件一行 → 清单 diff 只传变更文件
@@ -3138,7 +3147,7 @@ _rc()
 # cp -al 硬链接快照；s3 后端 = 既有 seaweedfs 路径原样保留（回退锚，一字不动）。
 # 探测失败（ssh 不通/根目录未建）一律回落 s3——行为与退役前完全一致。
 # stg 静态根必须是 Jenkins 槽位无关的共享绝对路径（build 1165 实证）：各 job
-# 按 BUILD_NUMBER%4 轮换 workspace，工作区级 static-stg 会被 checkout 清空
+# 按 BUILD_NUMBER 取模轮换 workspace，工作区级 static-stg 会被 checkout 清空
 # （sites 丢失 + .backend-fs 标记消失 → 后端误判 s3 → 内容发进桶、容器却 bind
 # 空工作区目录 → preprod 探活 404）。共享根一次播种（clonefile 种子），apps/
 # shuotong/rollback 所有 job 与 compose 卷插值（经 export 透传）同根。
