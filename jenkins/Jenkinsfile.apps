@@ -22,12 +22,21 @@
 // 前置: noda-apps 仓库 main 分支
 
 pipeline {
-    // 4 槽位轮换 workspace——同 job 并发构建互不踩踏，
-    // 同槽位串行时 node_modules/checkout 缓存仍可复用
+    // 槽位轮换 workspace（BUILD_NUMBER % 2）——同 job 并发构建互不踩踏，
+    // 同槽位串行时 node_modules/checkout 缓存仍可复用。
+    // 2026-12-13 由 4 槽收敛为 2 槽（noda-infra#32）：近 10 班零真实并发，而每槽
+    // 基座常驻 3.5-4.7G 且是互相独立的副本；2 槽足够覆盖「审批门等待的班次 +
+    // 同产品下一班并行构建」。第三个同奇偶在途班次（如 #N 停审批门、#N+2 开跑）
+    // 由 Jenkins 自动落到 ws-N@2：customWorkspace 被占用时不等待、也不共用目录，
+    // 而是取 @2/@3 后缀（WorkspaceList.allocate，本机 2.580.1 字节码核实）；该目录
+    // 一次性，post cleanup 自清、disk-guard 兜底回收。
+    // ⚠️ 取模数必须与 scripts/maintenance/disk-guard.sh 的 WS_SLOTS 一致——
+    // disk-guard 靠「班次号 % 槽数 = 槽位」保护在途工作区，不一致会误清在途
+    // 产物（#1743 同类事故）。
     agent {
         node {
             label ''
-            customWorkspace "${env.JOB_NAME}/ws-${env.BUILD_NUMBER.toInteger() % 4}"
+            customWorkspace "${env.JOB_NAME}/ws-${env.BUILD_NUMBER.toInteger() % 2}"
         }
     }
 
@@ -538,6 +547,25 @@ pipeline {
         }
         success {
             echo "✅ 产品 ${params.PRODUCT} 发布成功 (LAYER=${params.LAYER}, 镜像/内容: ${env.GIT_SHA})"
+        }
+        cleanup {
+            // 溢出工作区自清（noda-infra#32，2026-12-13）：主槽位 ws-N 被在途班次
+            // 占用时，Jenkins 把后到的同奇偶班次落到 ws-N@2（见文件头 customWorkspace
+            // 注释）。该目录是一次性的——基座约 4G 却没有复用价值，Jenkins 用完不删，
+            // disk-guard 的槽位判定也不认它。班次收尾时清空其内容；目录本身与
+            // ws-N@2@tmp 保留（@tmp 同样有 r4s 隧道密钥，红线）。
+            // 放 cleanup 而非 always：cleanup 晚于 always/failure，不抢在
+            // deploy-failure-*.log 归档之前。班次被硬杀时由 disk-guard 的
+            // clean_overflow_workspaces 兜底。
+            sh '''
+                case "${WORKSPACE##*/}" in
+                    ws-*@[2-9]*)
+                        echo "🧹 溢出工作区 ${WORKSPACE}（主槽位被占时 Jenkins 分配的一次性目录），清空内容"
+                        # 逐项删顶层条目而不删目录本身；符号链接只删链接不跟进去
+                        find "$WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+                        ;;
+                esac
+            '''
         }
     }
 }

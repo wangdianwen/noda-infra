@@ -7,10 +7,11 @@
 # 其余为 noda-buildcache / zcode 日志 / Docker 安装残留 / 各类更新缓存等再生项。
 # 本脚本是兜底层：阈值驱动，不再依赖人肉发现磁盘满。
 #
-# 分级（对 /System/Volumes/Data 的 avail）：
-#   FREE >= 60G   level 0  仅记录 + 心跳
-#   40G <= FREE < 60G  level 2  安全缓存清单
-#   FREE <  40G   level 1  安全清单 + Jenkins 空闲工作区 + dev 构建产物
+# 分级（对 /System/Volumes/Data 的 avail；目标 65G，2026-12-13 用户拍板 #32）：
+#   FREE >= 75G        仅记录 + 心跳（目标 +10G 缓冲）
+#   65G <= FREE < 75G  安全缓存清单 + 泳道清道夫
+#   FREE <  65G        上述 + Jenkins 空闲工作区 + 完工产物 + dev 构建产物
+#   failed 槽位深清 / 溢出工作区回收：恒跑（自带在途门）
 #   （水位告警 2026-12-13 起由两级水位告警取代旧 <20G 单级，见下）
 #
 # issue #29 扩展（2026-12-13，ENOSPC 三连遗留）：
@@ -54,6 +55,17 @@ WATERMARK_STATE_FILE="${HOME}/Library/Logs/noda-disk-watermark.state"
 WATERMARK_COOLDOWN_SEC="${NODA_WATERMARK_COOLDOWN_SEC:-21600}"   # 同级 6h 冷却
 # Jenkins builds 查询缓存（每轮取一次，供槽位终态判定复用）
 JENKINS_BUILDS_CACHE=""
+# 槽位轮换取模数——必须与 jenkins/Jenkinsfile.apps 的 customWorkspace
+# （BUILD_NUMBER % N）一致：本脚本靠「班次号 % N = 槽位」判定哪个槽位在途，
+# 不一致会把在途工作区当空闲清理（#1743 同类事故）。2026-12-13 由 4 收敛为 2（#32）。
+WS_SLOTS="${NODA_GUARD_WS_SLOTS:-2}"
+# 槽位取模在 Jenkinsfile.apps 历史上只出现过 2 和 4（2026-12-13 由 4 收敛为 2）。
+# 在途保护与槽位状态判定同时按 {WS_SLOTS} ∪ SLOT_MODULI 计算：任何一端被单独
+# 改动（回滚了 Jenkinsfile 没回滚守卫、或反之、或推送后首个班次才读到新文件），
+# 在途班次实际所在的槽位仍在保护名单里。失同步的后果因此从「误清在途产物」
+# （#1743 同类事故）降为「多保护一个不存在的槽位」。改 Jenkinsfile 取模数时
+# 把新值加进这里，并同步 WS_SLOTS。
+SLOT_MODULI="${NODA_GUARD_SLOT_MODULI:-2 4}"
 
 log()  { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 
@@ -199,6 +211,20 @@ clean_lane_worktrees()
     git -C "$repo" worktree prune >/dev/null 2>&1 || true
 }
 
+# -------- 在途班次所占槽位集合 --------
+# 输出空格分隔的槽位号（班次号对 WS_SLOTS 与 SLOT_MODULI 逐个取模的并集，无在途
+# 则为空）。调用前须先 fetch_jenkins_builds_cache。解析失败返回非零——调用方必须整函数跳过
+# （fail-closed）：空结果若被当成「无在途班次」，所有槽位都会失去保护，
+# 在途工作区的产物会被当空闲清理（#1743 同类事故）。
+in_flight_slots()
+{
+    python3 -c "
+import json,sys
+d=json.loads(sys.argv[1]); mods=[int(m) for m in sys.argv[2].split()]
+print(' '.join(str(x) for x in sorted({b['number']%m for m in mods for b in d['builds'] if b['building']})))" \
+        "$JENKINS_BUILDS_CACHE" "${WS_SLOTS} ${SLOT_MODULI}" 2>/dev/null
+}
+
 # -------- 完工班次产物清理（2026-12-10 增） --------
 # Jenkinsfile 卫生步骤在下一班 Build 开头才清上一班产物；轮换槽位若长期
 # 不被再次调度，产物（单班实测 nearby/web/.next 14G + out 4.4G）可滞留数日。
@@ -213,7 +239,7 @@ clean_finished_build_products()
 {
     # 精确版（2026-12-13）：旧逻辑「任何班次 in-flight 就跳过全部槽位」过度保守
     # （实证：ws-2 单槽 32G 滞留而其余槽位终态班次产物无人敢清）。改为按槽位
-    # 精确判定——在途班次的槽位 = 班次号 % 4（Jenkinsfile customWorkspace），
+    # 精确判定——在途班次的槽位 = 班次号 % WS_SLOTS（Jenkinsfile customWorkspace），
     # 仅保护这些槽位；其余槽位若最新班次为终态（SUCCESS/FAILURE/ABORTED），
     # 其产物已推桶/已废弃，可清。pgrep 判活弃用：终态班次的 durable 残留
     # 进程与 ws-1@tmp 隧道 ssh 会造成永久假阳性。API 不可达仍 fail-closed。
@@ -225,21 +251,19 @@ clean_finished_build_products()
         log "  跳过（Jenkins API 不可达，fail-closed）"
         return 0
     fi
-    slot_list=$(python3 -c "
-import json,sys
-d=json.loads(sys.argv[1])
-print(' '.join(str(b['number']%4) for b in d['builds'] if b['building']))" "$JENKINS_BUILDS_CACHE" 2>/dev/null)
-    if [ -z "$slot_list" ] && ! python3 -c "
-import json,sys
-d=json.loads(sys.argv[1])
-sys.exit(0 if any(b['building'] for b in d['builds']) else 1)" "$JENKINS_BUILDS_CACHE" 2>/dev/null; then
-        slot_list="NONE"
-    fi
+    slot_list=$(in_flight_slots) || {
+        log "  skip (builds parse failed, fail-closed)"
+        return 0
+    }
     protected=" $slot_list "
     for ws in "$JENKINS_WS_ROOT"/ws-*; do
         [ -d "$ws" ] || continue
         n=$(basename "$ws")
         case "$n" in *@tmp*) continue ;; esac
+        # 只处理主槽位 ws-<数字>。溢出工作区 ws-N@K 不走本函数：按目录名取槽位
+        # 得到的是「N@K」，永远不在保护名单里，停在审批门的溢出班次产物会被当
+        # 空闲清掉（#1743 同类事故）。溢出目录归 clean_overflow_workspaces。
+        [[ "$n" =~ ^ws-[0-9]+$ ]] || continue
         slot=${n#ws-}
         case "$protected" in *" $slot "*) log "  skip ${n}（班次 in-flight 占用中）"; continue ;; esac
         for t in "$ws"/noda-apps/*/web/.next "$ws"/noda-apps/*/web/out \
@@ -257,8 +281,8 @@ sys.exit(0 if any(b['building'] for b in d['builds']) else 1)" "$JENKINS_BUILDS_
 # #28 缺口补位：clean_finished_build_products 受全局 in-flight 门约束——长班次/
 # 审批门等待窗口内（最长 6.5h），失败槽位的残留完全无人回收（2026-12-13 #1777
 # ws-1 内 20G 失败残留判例）。本函数改按「槽位级」判定，与全局 in-flight 解耦。
-# 轮换口径 BUILD_NUMBER%4 定槽位归属（2026-12-13 经 Jenkins 控制台日志对
-# #1776-#1780 逐班实证），Jenkins builds API 一次拉取全场 build 终态缓存复用。
+# 轮换口径 BUILD_NUMBER % WS_SLOTS 定槽位归属（4 槽时期经 Jenkins 控制台日志对
+# #1776-#1780 逐班实证，2026-12-13 起收敛为 2 槽），Jenkins builds API 一次拉取全场 build 终态缓存复用。
 # 三重门（AND，任一不过=该槽位本轮不清）：
 #   ① 终态：该槽位最新 build ∈ {FAILURE, ABORTED}；API 不可达=fail-closed
 #      全函数跳过（同 #1743 判例口径：误清直接打挂发版，宁错过勿误删）
@@ -282,22 +306,31 @@ fetch_jenkins_builds_cache()
     return 0
 }
 
-jenkins_slot_latest_state()   # $1=槽位号; stdout: BUILDING|SUCCESS|FAILURE|ABORTED|UNSTABLE|UNKNOWN
+# 槽位最新班次状态（$1=槽位号；stdout: BUILDING|终态|UNKNOWN，无匹配班次则无输出）。
+# 取模口径与 in_flight_slots 相同（WS_SLOTS 与 SLOT_MODULI 并集，见文件头说明）。
+# 匹配的班次里只要有一个在跑即 BUILDING，否则取班次号最大的那个的终态——不依赖
+# API 的返回顺序。
+jenkins_slot_latest_state()
 {
     local slot="$1"
     [ -n "$JENKINS_BUILDS_CACHE" ] || { echo UNKNOWN; return; }
-    printf '%s' "$JENKINS_BUILDS_CACHE" | sed 's/},{/}\n{/g' | awk -v slot="$slot" '
+    printf '%s' "$JENKINS_BUILDS_CACHE" | sed 's/},{/}\n{/g' | awk -v slot="$slot" -v mods="${WS_SLOTS} ${SLOT_MODULI}" '
+        BEGIN { nm = split(mods, M, " ") }
         {
             if (match($0, /"number":[0-9]+/)) {
                 n = substr($0, RSTART + 9, RLENGTH - 9) + 0
-                if (n % 4 == slot) {
-                    if ($0 ~ /"building":true/) print "BUILDING"
-                    else if (match($0, /"result":"[A-Z]+"/)) print substr($0, RSTART + 10, RLENGTH - 11)
-                    else print "UNKNOWN"
-                    exit
+                hit = 0
+                for (i = 1; i <= nm; i++) if (n % M[i] == slot) hit = 1
+                if (!hit) next
+                if ($0 ~ /"building":true/) { print "BUILDING"; found = 1; exit }
+                if (n > best) {
+                    best = n
+                    if (match($0, /"result":"[A-Z]+"/)) res = substr($0, RSTART + 10, RLENGTH - 11)
+                    else res = "UNKNOWN"
                 }
             }
-        }'
+        }
+        END { if (!found && best > 0) print res }'
 }
 
 clean_failed_slot_products()
@@ -368,6 +401,53 @@ clean_failed_slot_products()
             log "  $(basename "$ws") 无可回收残留（终态 ${state}）"
         fi
     done
+}
+
+# -------- 溢出工作区回收（noda-infra#32，2026-12-13） --------
+# 背景：Jenkins 的 WorkspaceList.allocate 对被占用的 customWorkspace 不等待、也
+# 不共用目录，而是让后到的构建落到 <槽位>@2、@3…（本机 Jenkins 2.580.1 core
+# 字节码核实：allocate(FilePath) 见路径被别的构建持有即 withSuffix("@N")）。
+# 槽位收敛为 2 后，班次号同奇偶的两个班次同时在途即触发（如 #N 停审批门、
+# #N+2 开跑）。溢出工作区是一次性的：Jenkins 用完不删，基座约 4G 却没有复用
+# 价值，本脚本的槽位判定也不认它。流水线 post cleanup 自清为主，本函数兜底
+# 回收被硬杀的残留，恒跑。
+# 门：目录名 @ 前的槽位号无任何在途班次才回收——溢出目录只承载同奇偶班次，
+# 但「哪个在途班次落在溢出目录」从 API 得不到，故该槽位只要有在途班次就整体
+# 不动；builds 解析失败同样整函数跳过（fail-closed）。
+# 红线：ws-N@K@tmp 不碰（与其它 @tmp 一样有 r4s 隧道密钥）。
+clean_overflow_workspaces()
+{
+    [ -d "$JENKINS_WS_ROOT" ] || return 0
+    local ws n cands="" live
+    for ws in "$JENKINS_WS_ROOT"/ws-*/; do
+        [ -d "$ws" ] || continue
+        n=$(basename "${ws%/}")
+        [[ "$n" =~ ^ws-[0-9]+@[2-9][0-9]*$ ]] && cands="$cands$ws"$'\n'
+    done
+    [ -n "$cands" ] || return 0
+    log "-- 溢出工作区回收（ws-N@K，一次性目录）--"
+    if ! fetch_jenkins_builds_cache; then
+        log "  跳过（Jenkins builds API 不可达，fail-closed）"
+        return 0
+    fi
+    live=$(in_flight_slots) || {
+        log "  skip (builds parse failed, fail-closed)"
+        return 0
+    }
+    for ws in $cands; do
+        ws="${ws%/}"; n=$(basename "$ws")
+        slot="${n#ws-}"; slot="${slot%%@*}"
+        case " $live " in *" $slot "*)
+            log "  保留 ${n}（槽位 ws-${slot} 有在途班次，无法排除它正占用）"; continue ;;
+        esac
+        # @tmp 内的隧道/durable 进程命令行同样含本目录名——一并视为占用（保守）
+        if pgrep -f "jenkins/noda-apps/${n}" >/dev/null 2>&1; then
+            log "  保留 ${n}（有进程引用）"; continue
+        fi
+        log "  回收溢出工作区 ${n}（所在槽位 ws-${slot} 无在途班次）"
+        do_rm "$ws"
+    done
+    return 0
 }
 
 restore_docker()
@@ -514,23 +594,26 @@ main()
     # AC① 水位两级告警：清理前评估（升级即时可见；恢复也在此检测）
     watermark_alert "$free" "清理前"
 
-    # 双开关：free<60 清安全缓存 + 泳道清道夫；free<40 追加深度清单
-    # （空闲 ws + dev 产物，含泳道根）；清理后 <20G 发 TG 告警
+    # 双开关（目标：任何时候可用 >=65G，2026-12-13 用户拍板 noda-infra#32）：
+    #   >=75G 健康（目标 +10G 缓冲）不动；65-75G 清安全缓存 + 泳道清道夫；
+    #   <65G 已越线，追加深度清单（空闲 ws + dev 产物，含泳道根）
     if [ "$free" -ge 75 ]; then
         clean_caches=0; clean_deep=0
         log "水位健康（>=75G），无需清理"
-    elif [ "$free" -ge 50 ]; then
+    elif [ "$free" -ge 65 ]; then
         clean_caches=1; clean_deep=0
-        log "水位偏低（50-75G），执行安全缓存清单 + 泳道清道夫"
+        log "水位偏低（65-75G），执行安全缓存清单 + 泳道清道夫"
     else
         clean_caches=1; clean_deep=1
-        log "水位告急（<50G），执行深度清单（缓存 + 泳道清道夫 + 空闲工作区 + dev 构建产物）"
+        log "水位告急（<65G），执行深度清单（缓存 + 泳道清道夫 + 空闲工作区 + dev 构建产物）"
     fi
 
     [ "$clean_caches" -eq 1 ] && clean_safe_caches
     [ "$clean_caches" -eq 1 ] && clean_lane_worktrees
     # AC② failed 槽位深清：恒跑（自带三重门，健康水位也保持失败残留不滞留）
     clean_failed_slot_products
+    # 溢出工作区回收：恒跑（一次性目录，自带在途门）
+    clean_overflow_workspaces
     [ "$clean_deep" -eq 1 ] && clean_jenkins_workspaces
     [ "$clean_deep" -eq 1 ] && clean_finished_build_products
     [ "$clean_deep" -eq 1 ] && clean_dev_build_outputs
