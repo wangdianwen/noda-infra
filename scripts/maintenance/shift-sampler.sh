@@ -40,12 +40,9 @@ log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" | tee -a "$OUT"; }
 
 # 班次概况 → 制表符分隔的「状态<TAB>参数<TAB>阶段串」；阶段串形如
 # Build:SUCCESS|Test:BUILDING|...。接口读不到时输出 API_ERR。
-describe()
-{
-    local b s
-    b=$(api "$JENKINS_URL/job/noda-apps/$1/api/json?tree=building,result,actions%5Bparameters%5Bname,value%5D%5D") || { echo API_ERR; return; }
-    s=$(api "$JENKINS_URL/job/noda-apps/$1/wfapi/describe") || s='{}'
-    python3 - "$b" "$s" <<'PY'
+# 注意：这里用 python3 -c 而不是 here 文档——here 文档要先在临时目录建文件，盘满时
+# 建不出来，命令根本不会执行（#1786 判例：盘满瞬间 describe 输出为空）。
+DESCRIBE_PY='
 import json, sys
 try:
     b = json.loads(sys.argv[1]); w = json.loads(sys.argv[2])
@@ -58,7 +55,16 @@ params = " ".join("%s=%s" % (p["name"], p["value"])
 stages = "|".join("%s:%s" % (s["name"], s["status"]) for s in w.get("stages", [])
                   if not s["name"].startswith("Declarative"))
 print("%s\t%s\t%s" % (state, params, stages))
-PY
+'
+
+describe()
+{
+    local b s out
+    b=$(api "$JENKINS_URL/job/noda-apps/$1/api/json?tree=building,result,actions%5Bparameters%5Bname,value%5D%5D") || { echo API_ERR; return; }
+    s=$(api "$JENKINS_URL/job/noda-apps/$1/wfapi/describe") || s='{}'
+    out=$(python3 -c "$DESCRIBE_PY" "$b" "$s" 2>/dev/null) || { echo API_ERR; return; }
+    [ -n "$out" ] || { echo API_ERR; return; }
+    echo "$out"
 }
 
 stage_status()   # $1=阶段串 $2=阶段名 → stdout: 该阶段状态；没有该阶段则返回 1
@@ -133,8 +139,19 @@ except Exception:
 fi
 
 # ---- 采样 ----
-info=$(describe "$BUILD")
-[ "$info" = API_ERR ] && { log "班次 #${BUILD}：Jenkins 接口读不到，退出"; exit 1; }
+# 「读不到」= 空输出或 API_ERR。空输出绝不能当成「班次已结束」：#1786 盘满时
+# describe 输出为空，被误判为结束，量了一次半截槽位就退出了（判例，2026-12-13）。
+api_err() { [ -z "$1" ] || [ "$1" = API_ERR ]; }
+MAX_API_ERR="${NODA_SAMPLER_MAX_API_ERR:-240}"   # 连续读不到的上限（240 次 × 30s = 2h）
+
+info=""
+tries=0
+while api_err "$info"; do
+    tries=$(( tries + 1 ))
+    [ "$tries" -ge 10 ] && { log "班次 #${BUILD}：Jenkins 接口连续读不到，退出"; exit 1; }
+    sleep "$INTERVAL"
+    info=$(describe "$BUILD")
+done
 state="${info%%$'\t'*}"
 rest="${info#*$'\t'}"; params="${rest%%$'\t'*}"; stages="${rest#*$'\t'}"
 log "班次 #${BUILD} ${state} ${params}"
@@ -144,7 +161,7 @@ if [ "$state" != BUILDING ]; then
     exit 0
 fi
 
-measured=""
+measured="" apierrs=0
 while :; do
     if [ -z "$measured" ]; then
         bs=$(stage_status "$stages" Build || true)
@@ -154,7 +171,13 @@ while :; do
     fi
     sleep "$INTERVAL"
     info=$(describe "$BUILD")
-    [ "$info" = API_ERR ] && continue          # 偶发读不到：下一轮再试
+    if api_err "$info"; then                   # 偶发读不到：等一个间隔再试，不计为结束
+        apierrs=$(( apierrs + 1 ))
+        [ "$apierrs" -ge "$MAX_API_ERR" ] && { log "Jenkins 接口连续 ${apierrs} 次读不到，放弃采样"; exit 4; }
+        sleep "$INTERVAL"
+        continue
+    fi
+    apierrs=0
     state="${info%%$'\t'*}"
     rest="${info#*$'\t'}"; stages="${rest#*$'\t'}"
     sample "$stages"
