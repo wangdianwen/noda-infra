@@ -94,7 +94,12 @@ pipeline {
                 // IO 竞争拖慢、#1782 盘面 33Gi 基线干净仍 30.3m 吃穿——批量
                 // 增长后 30m 名义余量仅 3.5m，容差不设防）；#1264 形态挂死
                 // 止损由 45m 兜底（外层 curl max-time 300 根修不变）。
-                timeout(time: 45, unit: 'MINUTES')
+                // 2026-12-13 上调 60m：#1786 Build 45.3m 撞 45m 闸 ABORTED（批22
+                // 同量级增量反比 #1785 的 24m 翻倍——swap 22.7G 满压下 SSG 页
+                // 面翻转变慢，本轮零本地 IO 竞争已排除串行纪律问题；宿主重启
+                // 清 swap 属业主拍板项，闸值先行容差）；挂死止损由外层 curl
+                // max-time 300 兜底不变。
+                timeout(time: 60, unit: 'MINUTES')
             }
             steps {
                 // ⓪ Workspace 卫生（2026-11-08）：4 槽位轮换 + node_modules 常驻设计下，
