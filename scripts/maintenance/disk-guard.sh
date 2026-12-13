@@ -211,40 +211,47 @@ clean_lane_worktrees()
 #      6.5h 内新鲜 = 班次仍可能停在审批门（GATE_WAIT_TOTAL=6h 上限 + 余量）。
 clean_finished_build_products()
 {
-    log "-- finished build products (slots without live process) --"
+    # 精确版（2026-12-13）：旧逻辑「任何班次 in-flight 就跳过全部槽位」过度保守
+    # （实证：ws-2 单槽 32G 滞留而其余槽位终态班次产物无人敢清）。改为按槽位
+    # 精确判定——在途班次的槽位 = 班次号 % 4（Jenkinsfile customWorkspace），
+    # 仅保护这些槽位；其余槽位若最新班次为终态（SUCCESS/FAILURE/ABORTED），
+    # 其产物已推桶/已废弃，可清。pgrep 判活弃用：终态班次的 durable 残留
+    # 进程与 ws-1@tmp 隧道 ssh 会造成永久假阳性。API 不可达仍 fail-closed。
+    log "-- finished build products (per-slot API precision) --"
     [ -d "$JENKINS_WS_ROOT" ] || return 0
-    if jenkins_build_in_flight; then
-        log "  跳过（Jenkins 有 in-flight 班次，含审批门等待态）"
+    local protected slot_list ws n t
+    # 复用 #29 引入的 builds 缓存拉取（URL 已编码；失败= fail-closed 不清任何槽位）
+    if ! fetch_jenkins_builds_cache; then
+        log "  跳过（Jenkins API 不可达，fail-closed）"
         return 0
     fi
-    local ws t lockreg fresh_lock
+    slot_list=$(python3 -c "
+import json,sys
+d=json.loads(sys.argv[1])
+print(' '.join(str(b['number']%4) for b in d['builds'] if b['building']))" "$JENKINS_BUILDS_CACHE" 2>/dev/null)
+    if [ -z "$slot_list" ] && ! python3 -c "
+import json,sys
+d=json.loads(sys.argv[1])
+sys.exit(0 if any(b['building'] for b in d['builds']) else 1)" "$JENKINS_BUILDS_CACHE" 2>/dev/null; then
+        slot_list="NONE"
+    fi
+    protected=" $slot_list "
     for ws in "$JENKINS_WS_ROOT"/ws-*; do
         [ -d "$ws" ] || continue
-        case "$(basename "$ws")" in *@tmp*) continue ;; esac
-        if pgrep -f "jenkins/noda-apps/$(basename "$ws")" >/dev/null 2>&1; then
-            continue
-        fi
-        fresh_lock=""
-        for lockreg in "$ws"/.noda-locks-*; do
-            [ -e "$lockreg" ] || continue
-            if [ -z "$(find "$lockreg" -mmin +390 -print 2>/dev/null)" ]; then
-                fresh_lock=1
-                break
-            fi
-        done
-        if [ -n "$fresh_lock" ]; then
-            log "  跳过 $(basename "$ws")（.noda-locks 标记 6.5h 内活跃，班次或停在审批门）"
-            continue
-        fi
+        n=$(basename "$ws")
+        case "$n" in *@tmp*) continue ;; esac
+        slot=${n#ws-}
+        case "$protected" in *" $slot "*) log "  skip ${n}（班次 in-flight 占用中）"; continue ;; esac
         for t in "$ws"/noda-apps/*/web/.next "$ws"/noda-apps/*/web/out \
                  "$ws"/noda-apps/e2e/playwright-report "$ws"/noda-apps/e2e/test-results \
                  "$ws"/noda-apps/e2e/coverage; do
             [ -d "$t" ] || continue
-            log "  cleanup $(basename "$ws"): ${t#$JENKINS_WS_ROOT/}"
+            log "  cleanup $n: ${t#$JENKINS_WS_ROOT/}"
             do_rm "$t"
         done
     done
 }
+
 
 # -------- failed/aborted 班次槽位深清（issue #29 AC②，2026-12-13） --------
 # #28 缺口补位：clean_finished_build_products 受全局 in-flight 门约束——长班次/
