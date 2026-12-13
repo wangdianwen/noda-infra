@@ -17,6 +17,10 @@ launchd 的 plist 是普通文件、可版本管理）。r4s 侧仍走 `deploy/c
 | com.noda.gate-bot-watch | 每天 08:00 | website-gate bot_watch（dc 规则残余监测） | website-gate/logs/bot-watch.log |
 | com.noda.ops-rounds | 每天 03/09/15/23 | noda-social 小红书四轮运营（run_round.py，工作目录 noda-social） | noda-social xhs-ops 账本 |
 | noda.weekly-maintenance | 周日 03:30 | scripts/maintenance/weekly-maintenance.sh | ~/Library/Logs/noda-maintenance.log |
+| com.noda.ops-close | 每 5 分钟（RunAtLoad） | noda 任务清单自动关单 B 档消费者（#290；脚本本体在仓外 `~/Library/Application Support/noda/ops-task-close-consumer.sh`，尚未入库——遗留项） | ~/Library/Logs/noda-ops-task-close/launchd.{out,err}.log |
+| noda.social.archive-sweep | 每天 09:30 | noda-social 档案清扫（`uv run social archive sweep`，cd noda-social） | noda-social xhs-ops/archive-sweep.log |
+| noda.social.journal-watchdog | 每小时 | noda-social journal watchdog（`scripts/journal_watchdog.py`，WorkingDirectory noda-social） | noda-social xhs-ops/watchdog.log |
+| com.noda.issue522.weeklyverify | 一次性（12-04 10:30，年历残座） | issue522 周五发送一次性复验（自删式）；#522 已于 2026-12-01 关单，2026-12-04 实跑因脚本语法错 exit 2（定性见退役记录），处置建议留业主拍板 | /tmp/issue522-weeklyverify.log |
 
 `reeval-timers/` 下是带日期的一次性复评提醒（TG 通知 noda-apps issue 数据窗到期），火过即失效，仅存档不复用。
 
@@ -49,3 +53,11 @@ launchctl bootout gui/$(id -u)/com.noda.gate-probe
 原 crontab 全文存档：`crontab-retired-2026-11-05.txt`。用户终端执行
 `crontab -l > ~/project/noda-infra/deploy/launchd-mac/crontab-retired-2026-11-05.txt && crontab -r`
 即完成退役（launchd 验装成功后执行，避免双跑窗口）。
+
+### 2026-12-13（#31 部署位收编巡检）
+
+- **幽灵 bootout**：`com.noda.issue518.osmverify` 在 launchctl list 在座（last exit 2）但部署位 plist 文件已删（幽灵态）。已 `launchctl bootout gui/501/com.noda.issue518.osmverify`，复扫不在座；其脚本 `scripts/oneshot-518/verify-osm-gate.sh` 仍在仓存档。
+- **残渣删除**：部署位 `com.noda.disk-guard.plist.bak-20261129`（旧 daily 07:10 版，已被 hourly 版取代）删除；删除前内容归档 `retired/com.noda.disk-guard.daily-retired.plist`（byte 一致 + plutil -lint OK）。
+- **com.noda.issue522.weeklyverify exit 2 定性（豁免，不改脚本本体）**：一次性自删复验件，`verify-weekly-email.sh` line 17 的 BODY 收尾引号被误写为 `\"`，字符串不闭合 → bash `unexpected EOF`（exit 2，与 launchd LastExitStatus=512 吻合）。fail-fast 发生在 gh 评论/自删动作之前，零副作用。其验证对象 wangdianwen/noda-apps#522 已于 2026-12-01 关单，验证目的已被超越，故不修本体（修仓内文件即改在役行为，且该件已无有效触发窗口）。**建议业主拍板：bootout + rm 该 plist**；不处理则 2027-12-04 10:30 会再触发一次同名 exit 2（仍无害）。
+- **install.sh 安装 glob** `com.noda.*.plist` → `*.plist`：本次收编的 `noda.social.*` 两件与既有 `noda.weekly-maintenance` 自此纳入幂等安装范围（`retired/`、`reeval-timers/` 为子目录，顶层 glob 不会误装）。
+- 第三方 4 件（com.google.GoogleUpdater.wake / com.tencent.Lemon.trash / homebrew.mxcl.postgresql@17 / sh.brew.jenkins-lts）按规约只盘点不收编不动（明细见 #31 交付报告）。

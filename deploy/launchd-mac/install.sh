@@ -9,7 +9,10 @@ DEST="$HOME/Library/LaunchAgents"
 UID_N="$(id -u)"
 
 shopt -s nullglob
-plist_files=("$SRC"/com.noda.*.plist)
+# 2026-12-13（#31）：glob 由 com.noda.*.plist 扩为 *.plist——noda.social.*、
+# noda.weekly-maintenance 等非 com.noda 前缀的在役件一并纳入幂等安装；
+# retired/ 与 reeval-timers/ 是子目录，顶层 glob 不会误装。
+plist_files=("$SRC"/*.plist)
 if [ ${#plist_files[@]} -eq 0 ]; then
   echo "错误：$SRC 下没有 com.noda.*.plist" >&2
   exit 1
