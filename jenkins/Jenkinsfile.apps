@@ -121,6 +121,10 @@ pipeline {
                         source scripts/pipeline-stages.sh
                         export SSH_KEY_FILE
                         pipeline_queue_gate "$PRODUCT"
+                        # 宿主盘余量门禁（noda-infra#32）：余量容纳不了本次构建峰值就直接
+                        # 失败，不把盘写满。放在队列门之后（等锁期间盘面可能变化）、卫生
+                        # 步骤之后（上一班留在本槽位的产物已先回收）。
+                        pipeline_host_disk_gate "$PRODUCT" "$LAYER"
                         # 资源门禁：r4s 枯竭（weed GC 贴线/可用内存见底/高负载/上一班
                         # 中继未清场）时等待自愈，超时不跑——省掉注定又慢又险的发版
                         pipeline_resource_gate

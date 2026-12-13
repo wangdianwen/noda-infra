@@ -5094,6 +5094,42 @@ pipeline_release_static_publish_lock()
     log_info "静态全局锁已释放（审批窗口不再阻塞其他静态发布，Deploy 前重取）"
 }
 
+# pipeline_host_disk_gate - 宿主盘余量门禁（noda-infra#32，2026-12-13 #1786 判例）
+# 背景：静态班次的构建峰值必须同时容纳 .next 与 out/——导出期间两份并存，措施 C
+# （导出后回收 .next/server）管不到这一段。nearby 实测 .next 14G + out 13G，加上
+# 构建内存压力推高的 swap（#1786 实测 +4G），一个 nearby/static 班次约需 32G 余量。
+# #1786 以 30G 起步，导出末尾 ENOSPC：可用归零、班次卡死、盘上其它服务一起遭殃。
+# 行为：写任何产物之前判定，余量不足立即失败并说明原因。不等待——盘面不会自愈，
+# 等下去只是白占执行器。阈值可用环境变量覆盖；读不到余量时放行（门禁自身的故障
+# 不该拦住发版）。
+# 判据：#1785 以 37G 起步成功；#1786 以 30G 起步差约 2G 失败 → nearby 静态取 36G。
+# 其余情形（别的产品的静态班、api 班）没有实测数据：api 构建产物落在 Docker 的
+# 固定磁盘文件里，对宿主可用空间占用很小。只设一个略高于守卫告急线（8G）的保底
+# 值 12G，不凭猜测拦发版；有实测数据后再分别收紧。
+pipeline_host_disk_gate()   # $1=产品 $2=层（缺省取 LAYER，再缺省 all）
+{
+    local product="$1" layer="${2:-${LAYER:-all}}" need avail
+    if [ "$product" = "nearby" ] && [ "$layer" != "api" ]; then
+        need="${HOST_DISK_MIN_FREE_GB_STATIC:-36}"
+    else
+        need="${HOST_DISK_MIN_FREE_GB_DEFAULT:-12}"
+    fi
+    avail=$(df -g /System/Volumes/Data 2>/dev/null | awk 'NR==2{print $4}')
+    case "$avail" in
+        ''|*[!0-9]*)
+            log_warn "宿主盘门禁：读不到可用空间（df 输出异常），放行"
+            return 0
+            ;;
+    esac
+    if [ "$avail" -lt "$need" ]; then
+        log_error "宿主盘余量不足：可用 ${avail}G < 本次构建所需的 ${need}G（${product}/${layer}）"
+        log_error "静态导出期间 .next 与 out/ 并存（nearby 实测 14G + 13G），构建还会推高 swap；余量不够硬跑只会把盘写满。"
+        log_error "处理：重启 Mac 回收 swap（通常能拿回 20G 以上），或清理后重发；阈值可用环境变量 HOST_DISK_MIN_FREE_GB_STATIC 覆盖。"
+        return 1
+    fi
+    log_success "宿主盘门禁通过（可用 ${avail}G ≥ ${need}G，${product}/${layer}）"
+}
+
 # pipeline_resource_gate - 发版前置资源门禁（2026-10-07）
 # 背景：#661 实证单机资源枯竭时管线照跑=建容器停滞 191s+轮转 4-6 倍波动；且
 # 6h 审批窗口内资源状态漂移（Build 时健康 ≠ Deploy 时健康）。锁解决「管线互抢」，
