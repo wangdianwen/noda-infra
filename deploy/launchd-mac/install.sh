@@ -28,4 +28,17 @@ for f in "${plist_files[@]}"; do
   echo "已安装 $label"
 done
 
+# 2026-12-14（#40）：consumers/ 消费脚本部署。plist 的 ProgramArguments 引用的是
+# 部署位绝对路径（~/Library/Application Support/noda/*.sh），顶层 *.plist glob
+# 不覆盖子目录，故在此单独把 consumers/*.sh 刷新到部署位——ops-close 自此可
+# 完全由本仓复现部署（仓内为唯一事实源，部署位副本由 install 幂等覆盖）。
+consumer_files=("$SRC"/consumers/*.sh)
+if [ ${#consumer_files[@]} -gt 0 ]; then
+  mkdir -p "$HOME/Library/Application Support/noda"
+  for s in "${consumer_files[@]}"; do
+    cp "$s" "$HOME/Library/Application Support/noda/$(basename "$s")"
+    echo "已部署消费脚本 $(basename "$s") → ~/Library/Application Support/noda/"
+  done
+fi
+
 echo "全部完成。查看状态：launchctl print gui/$UID_N/com.noda.gate-probe"
