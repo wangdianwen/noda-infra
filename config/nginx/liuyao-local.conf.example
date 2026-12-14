@@ -804,6 +804,17 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
     }
 
+    # sitemap 分片（#34 滞后清欠 2026-12-14：preprod 此前只有根 index 精确路由，
+    # items/wiki/legacy 分片全落静态桶 404——legacy 分片上线判例暴露）。正则与
+    # prod default.conf 两处同式（新增片名族三处同步改，否则 index 在列 404）。
+    location ~ ^/sitemap(?:-pages|-catalog|-wiki|-items-[0-9]+|-legacy-[0-9]+)?\.xml$ {
+        proxy_pass http://$preprod_noda_api_upstream;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
     # root 树自持实体（#126 P0 root↔en 去重白名单，清单同步 noda-apps
     # mirror-en-root.mjs——注释与清单全文见 default.conf noda.co.nz 块同名
     # location，测试域行为与 prod 对齐）
