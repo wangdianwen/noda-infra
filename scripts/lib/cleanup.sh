@@ -97,8 +97,14 @@ docker_host_hygiene()
     docker run --rm --privileged --pid=host justincormack/nsenter1 /sbin/fstrim -v /var/lib/docker >/dev/null 2>&1 \
         || log_warn "fstrim 未成功（nsenter1 镜像拉取失败?），宿主机空间本轮未回收"
 
-    echo "🧹 清理未使用镜像（运行中容器的镜像不受影响）..."
-    docker image prune -af >/dev/null 2>&1 || true
+    echo "🧹 清理未使用镜像（运行中容器的镜像不受影响；宽限期保护在途镜像）..."
+    # #39 兄弟路径收口（2026-12-15 #1827/#1828 双 FAILURE 判例）：A 构建失败
+    # 触发本清理时，B 构建刚 buildx --load 的镜像尚未被任何容器引用——
+    # 无年龄保护的 prune -af 会把在途镜像杀掉，B 的 preprod compose up 阶段
+    # 本地无镜像、远端 pull access denied 即败（镜像 tag=commit，不存在远端）。
+    # 与 image-cleanup.sh 的 IMAGE_RETENTION_GRACE_MIN 同源：30 分钟内创建的
+    # 镜像一律保留（build→compose 拉取全程 ≤25 分钟），期外照常回收。
+    docker image prune -af --filter "until=${IMAGE_RETENTION_GRACE_MIN:-30}m" >/dev/null 2>&1 || true
 
     rm -rf "$lockdir"
 
