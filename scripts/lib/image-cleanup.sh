@@ -220,11 +220,35 @@ cleanup_all_environments()
 # docker 宿主机本地镜像，两者互补。
 IMAGE_KEEP="${IMAGE_KEEP:-2}"
 
+# 并行构建宽限期（2026-12-14 issue #39 判例，noda-apps #1800）：本机 daemon 被
+# 并行构建共用，A 构建刚 buildx --load 的镜像对 B 构建的 retention 只是
+# 「无容器引用的旧镜像」——#1801 的 IMAGE_KEEP=2 一删，#1800 compose 拉镜像
+# 403 → preprod 502×30 → 整构建 FAILURE。策略：删除候选中「创建于最近 N 分钟
+# 内」的镜像一律跳过（构建→compose 拉取全程 ≤25 分钟含 Deploy 排队，30 分钟
+# 窗口内的镜像必是别的在途构建刚产的）；期外旧镜像照常回收，不阻碍 retention
+# 本职。0 关闭保护。CreatedAt 解析失败时保守不删（宁可漏删不可误删）。
+IMAGE_RETENTION_GRACE_MIN="${IMAGE_RETENTION_GRACE_MIN:-30}"
+
+# _image_created_to_epoch - docker CreatedAt 字符串转 epoch 秒，失败输出空
+# 输入形如 "2026-12-14 20:01:55 +1300 NZDT"（docker images {{.CreatedAt}}）；
+# 尾缀时区名（CST/NZDT…）不参与解析，取前 3 列即可。GNU date 优先、BSD date
+# 兜底（macOS 构建机 / Linux 皆可跑）。
+_image_created_to_epoch()
+{
+    local base
+    base=$(printf '%s' "$1" | awk '{print $1, $2, $3}')
+    date -u -d "${base}" +%s 2>/dev/null \
+        || date -j -u -f '%Y-%m-%d %H:%M:%S %z' "${base}" +%s 2>/dev/null \
+        || printf ''
+}
+
 # docker_image_retention - 保留指定仓库最新 N 个镜像，删除其余
 # 参数:
 #   $1: 仓库名（如 noda-api）
 #   $2: 保留数（默认 IMAGE_KEEP=2）
 #   $3: mode（local|remote；remote 经 remote_exec 在 r4s 执行。默认 local）
+# 宽限期：候选镜像创建于 IMAGE_RETENTION_GRACE_MIN 分钟内 → 跳过不删
+# （issue #39：防并行在途构建互删镜像）
 docker_image_retention()
 {
     local repo="$1" keep="${2:-${IMAGE_KEEP}}" mode="${3:-local}"
@@ -236,18 +260,57 @@ docker_image_retention()
     fi
     [ -n "${imgs}" ] || return 0
     # CreatedAt（ISO 序=字典序）在前整行逆序去重 → 同 ID 多 tag 折叠为 1 版
-    ids=$(printf '%s\n' "${imgs}" | sort -ur | awk '{print $NF}')
+    # （保留整行 "CreatedAt ID"：宽限期判定需要每候选的创建时间）
+    ids=$(printf '%s\n' "${imgs}" | sort -ur)
     total=$(printf '%s\n' "${ids}" | grep -c . || true)
     [ "${total}" -gt "${keep}" ] || return 0
     stale=$(printf '%s\n' "${ids}" | tail -n +$((keep + 1)))
-    log_info "镜像保留(${mode}): ${repo} 共 ${total} 版，保留最新 ${keep}，删除其余 $((total - keep))"
-    # -f：陈旧镜像常挂多个历史 tag，按 ID 裸删会报 "referenced in multiple
-    # repositories" 静默失败；-f 只影响非保留 ID（在用容器仍受 Docker 保护）
-    if [ "${mode}" = "remote" ]; then
-        for id in ${stale}; do remote_exec "docker rmi -f ${id} >/dev/null 2>&1 || true"; done
-    else
-        for id in ${stale}; do docker rmi -f "${id}" >/dev/null 2>&1 || true; done
+
+    # 宽限期参数净化：非数字/空回退默认 30，保护不因配置错误而失效
+    local grace_min="${IMAGE_RETENTION_GRACE_MIN}"
+    case "${grace_min}" in
+        ''|*[!0-9]*) grace_min=30 ;;
+    esac
+    local grace_cutoff=0 grace_skip=0 created_at created_epoch
+    if [ "${grace_min}" -gt 0 ] 2>/dev/null; then
+        grace_cutoff=$(($(date +%s) - grace_min * 60))
     fi
+
+    local del_ids=""
+    while IFS= read -r line; do
+        [ -n "${line}" ] || continue
+        id=${line##* }
+        if [ "${grace_cutoff}" -gt 0 ]; then
+            created_at=${line% *}
+            created_epoch=$(_image_created_to_epoch "${created_at}")
+            if [ -z "${created_epoch}" ] || [ "${created_epoch}" -ge "${grace_cutoff}" ]; then
+                log_info "镜像保留(${mode}): 跳过 ${id}（宽限期内/时间解析失败，疑似并行在途构建产出，保护不删）"
+                grace_skip=$((grace_skip + 1))
+                continue
+            fi
+        fi
+        del_ids="${del_ids}${id}"$'\n'
+    done <<EOF
+${stale}
+EOF
+
+    if [ -n "${del_ids}" ]; then
+        local grace_note=""
+        if [ "${grace_skip}" -gt 0 ]; then
+            grace_note="（另保护宽限期内 ${grace_skip} 个）"
+        fi
+        log_info "镜像保留(${mode}): ${repo} 共 ${total} 版，保留最新 ${keep}，删除 $((total - keep - grace_skip)) 个${grace_note}"
+        # -f：陈旧镜像常挂多个历史 tag，按 ID 裸删会报 "referenced in multiple
+        # repositories" 静默失败；-f 只影响非保留 ID（在用容器仍受 Docker 保护）
+        if [ "${mode}" = "remote" ]; then
+            for id in ${del_ids}; do remote_exec "docker rmi -f ${id} >/dev/null 2>&1 || true"; done
+        else
+            for id in ${del_ids}; do docker rmi -f "${id}" >/dev/null 2>&1 || true; done
+        fi
+    else
+        log_info "镜像保留(${mode}): ${repo} 共 ${total} 版，候选 $((total - keep)) 个均在宽限期内（${IMAGE_RETENTION_GRACE_MIN}min，疑似并行在途构建），本轮不删"
+    fi
+    return 0
 }
 
 # ============================================
