@@ -17,10 +17,9 @@ launchd 的 plist 是普通文件、可版本管理）。r4s 侧仍走 `deploy/c
 | com.noda.gate-bot-watch | 每天 08:00 | website-gate bot_watch（dc 规则残余监测） | website-gate/logs/bot-watch.log |
 | com.noda.ops-rounds | 每天 03/09/15/23 | noda-social 小红书四轮运营（run_round.py，工作目录 noda-social） | noda-social xhs-ops 账本 |
 | noda.weekly-maintenance | 周日 03:30 | scripts/maintenance/weekly-maintenance.sh | ~/Library/Logs/noda-maintenance.log |
-| com.noda.ops-close | 每 5 分钟（RunAtLoad） | noda 任务清单自动关单 B 档消费者（#290；脚本本体在仓外 `~/Library/Application Support/noda/ops-task-close-consumer.sh`，尚未入库——遗留项） | ~/Library/Logs/noda-ops-task-close/launchd.{out,err}.log |
+| com.noda.ops-close | 每 5 分钟（RunAtLoad） | noda 任务清单自动关单 B 档消费者（#290；脚本本体仓内 `consumers/ops-task-close-consumer.sh`，install.sh 部署到 `~/Library/Application Support/noda/` 供 plist 绝对路径调用） | ~/Library/Logs/noda-ops-task-close/launchd.{out,err}.log |
 | noda.social.archive-sweep | 每天 09:30 | noda-social 档案清扫（`uv run social archive sweep`，cd noda-social） | noda-social xhs-ops/archive-sweep.log |
 | noda.social.journal-watchdog | 每小时 | noda-social journal watchdog（`scripts/journal_watchdog.py`，WorkingDirectory noda-social） | noda-social xhs-ops/watchdog.log |
-| com.noda.issue522.weeklyverify | 一次性（12-04 10:30，年历残座） | issue522 周五发送一次性复验（自删式）；#522 已于 2026-12-01 关单，2026-12-04 实跑因脚本语法错 exit 2（定性见退役记录），处置建议留业主拍板 | /tmp/issue522-weeklyverify.log |
 | com.noda.wiki-fetch | 每天 13:30（缺省，待业主定） | 百科 browser 模式取页（noda-apps/ops/wiki-fetch，#604；凭据 ~/.config/noda/wiki-fetch.env） | ~/.config/noda/wiki-fetch.log / .launchd.log |
 
 `reeval-timers/` 下是带日期的一次性复评提醒（TG 通知 noda-apps issue 数据窗到期），火过即失效，仅存档不复用。
@@ -62,3 +61,9 @@ launchctl bootout gui/$(id -u)/com.noda.gate-probe
 - **com.noda.issue522.weeklyverify exit 2 定性（豁免，不改脚本本体）**：一次性自删复验件，`verify-weekly-email.sh` line 17 的 BODY 收尾引号被误写为 `\"`，字符串不闭合 → bash `unexpected EOF`（exit 2，与 launchd LastExitStatus=512 吻合）。fail-fast 发生在 gh 评论/自删动作之前，零副作用。其验证对象 wangdianwen/noda-apps#522 已于 2026-12-01 关单，验证目的已被超越，故不修本体（修仓内文件即改在役行为，且该件已无有效触发窗口）。**建议业主拍板：bootout + rm 该 plist**；不处理则 2027-12-04 10:30 会再触发一次同名 exit 2（仍无害）。
 - **install.sh 安装 glob** `com.noda.*.plist` → `*.plist`：本次收编的 `noda.social.*` 两件与既有 `noda.weekly-maintenance` 自此纳入幂等安装范围（`retired/`、`reeval-timers/` 为子目录，顶层 glob 不会误装）。
 - 第三方 4 件（com.google.GoogleUpdater.wake / com.tencent.Lemon.trash / homebrew.mxcl.postgresql@17 / sh.brew.jenkins-lts）按规约只盘点不收编不动（明细见 #31 交付报告）。
+
+### 2026-12-14（#40 launchd 遗留清尾）
+
+- **com.noda.issue522.weeklyverify 退役三连留证**：仓内副本移入 `retired/`（byte 一致 + plutil -lint OK）；bootout 前 `launchctl print gui/501/com.noda.issue522.weeklyverify` 全量 dump 归档 `retired/com.noda.issue522.weeklyverify.launchctl-print-20261214.txt`；`launchctl bootout gui/501/com.noda.issue522.weeklyverify` exit 0 → 部署位 rm → 复扫 `launchctl list` 不在座、`launchctl print` 报 Could not find service。退役依据（exit 2 定性、#522 已关单、不退役则 2027-12-04 残触发一次）见 2026-12-13 条目。
+- **ops-close 消费脚本入仓**：`ops-task-close-consumer.sh`（#290 产物）自部署位 `~/Library/Application Support/noda/` byte 一致拷入 `consumers/`（md5 双侧一致 `ac88dc05ec1a178a70f660e323f24046`，bash -n OK）。install.sh 增补 consumers/ 部署步（顶层 `*.plist` glob 不覆盖子目录）：install 时把 `consumers/*.sh` 刷新到 `~/Library/Application Support/noda/`，plist 的 ProgramArguments 保持部署位绝对路径不动（在役行为零变化），ops-close 自此可完全由本仓复现部署。
+- **④ 巡检**：仓内 12 件在役 plist ↔ 部署位逐个 cmp 零漂移（gate-check/gate-ga4 两孤本 #30 已清，两侧均不存在，漂移自然消除）；已知例外：`com.noda.wiki-fetch` 未部署（README 注明待业主定）、`noda.social.*` 两件部署位缺失（#40 巡检新发现，待承接）。
