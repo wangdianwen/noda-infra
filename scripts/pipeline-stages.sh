@@ -378,6 +378,91 @@ _layer_want_api()    { [ "$LAYER_FILTER" = "all" ] || [ "$LAYER_FILTER" = "api" 
 _layer_want_web()    { [ "$LAYER_FILTER" = "all" ] || [ "$LAYER_FILTER" = "web" ]; }
 _layer_want_static() { [ "$LAYER_FILTER" = "all" ] || [ "$LAYER_FILTER" = "static" ]; }
 
+# ============================================
+# 镜像 pin 防线（2026-12-15 issue #41 判例，noda-apps #1828/#1829）
+# ============================================
+# 事故：buildx_load_verified inspect 通过后，Build→Deploy 空窗（Test+Lint+排队，
+# #1828 实测约 21 分钟）内 Docker Desktop（containerd snapshotter）磁盘压力 GC
+# 清除「无容器引用」的镜像——带 tag 也删（盘谷 26G）→ Deploy 段 compose pull
+# No such image → preprod 双容器下线。
+# 防线：inspect 通过后立即 docker create 停泊容器（不启动）钉住引用——
+# GC / image prune 不回收有容器引用的镜像。
+# 生命周期：
+#   创建 —— _img_pin_create：inspect 通过后，api / static 各一枚
+#   兜底 —— _img_pin_stale_clean：buildx_load_verified 入口，删超过 PIN_MAX_AGE_H
+#          （默认 8h，0=关闭）的陈旧 pin，回收 ABORT 班残留的孤儿 pin
+#   收尾 —— img_pin_cleanup：pipeline_cleanup（Jenkinsfile post always）按本班
+#          GIT_SHA 移除本班 pin；并发他班 pin 名含各自 GIT_SHA，绝不误删
+# 与 docker_host_hygiene 共存性（issue #41 编排者核实项）：
+#   ① hygiene 的 image prune -af 只删「无容器引用」镜像——pin 即容器引用，天然免疫；
+#   ② cleanup_stopped_containers 的 container prune（until=24h）已带
+#     label!=noda.img-pin=1 排除 pin（scripts/lib/cleanup.sh），双路径均不误删。
+IMG_PIN_PREFIX="img-pin-"
+IMG_PIN_LABEL="noda.img-pin=1"
+
+# _img_pin_name - tag → pin 容器名（: / 清洗为 -，容器名仅允许 [a-zA-Z0-9_.-]）
+_img_pin_name()
+{
+    printf '%s%s' "${IMG_PIN_PREFIX}" "${1//[:\/]/-}"
+}
+
+# _img_pin_stale_clean - 清理超过 PIN_MAX_AGE_H（默认 8，0=关闭）的陈旧 pin
+# 只按前缀 + 年龄判定：并发在途班的 pin 是分钟级新容器永不命中；年龄解析失败
+# 保守不删（同 #39 宽限期口径，宁可漏删不可误删）。非数字回退默认 8。
+_img_pin_stale_clean()
+{
+    local max_age_h="${PIN_MAX_AGE_H:-8}"
+    case "${max_age_h}" in
+        ''|*[!0-9]*) max_age_h=8 ;;
+    esac
+    [ "${max_age_h}" -gt 0 ] 2>/dev/null || return 0
+    local pins pin_name pin_epoch cutoff
+    pins=$(docker ps -a --filter "name=${IMG_PIN_PREFIX}" --format '{{.Names}}\t{{.CreatedAt}}' 2>/dev/null) || return 0
+    [ -n "${pins}" ] || return 0
+    cutoff=$(( $(date +%s) - max_age_h * 3600 ))
+    while IFS=$'\t' read -r pin_name created; do
+        [ -n "${pin_name}" ] || continue
+        pin_epoch=$(_image_created_to_epoch "${created}")
+        if [ -n "${pin_epoch}" ] && [ "${pin_epoch}" -le "${cutoff}" ]; then
+            log_info "陈旧 pin 清理(>${max_age_h}h): ${pin_name}" >&2
+            docker rm -f "${pin_name}" >/dev/null 2>&1 || true
+        fi
+    done <<<"${pins}"
+    return 0
+}
+
+# _img_pin_create - 停泊容器钉住镜像引用（#41：GC 不回收有容器引用的镜像）
+# 保护措施：创建失败仅 log_warn 降级，绝不阻断构建主流程；重入幂等（已钉即跳过）
+_img_pin_create()
+{
+    local tag="$1" pin
+    pin=$(_img_pin_name "${tag}")
+    if docker container inspect "${pin}" >/dev/null 2>&1; then
+        return 0
+    fi
+    if docker create --name "${pin}" --label "${IMG_PIN_LABEL}" "${tag}" >/dev/null 2>&1; then
+        log_info "镜像已 pin（防 GC 清除，#41 判例）: ${pin}" >&2
+    else
+        log_warn "镜像 pin 创建失败（保护降级，不阻断）: ${tag} → ${pin}" >&2
+    fi
+    return 0
+}
+
+# img_pin_cleanup - 移除本班 pin（pipeline_cleanup 收尾调用；GIT_SHA 未设时空转）
+img_pin_cleanup()
+{
+    [ -n "${GIT_SHA:-}" ] || return 0
+    local pin
+    for pin in "$(_img_pin_name "noda-api:${GIT_SHA}")" \
+               "$(_img_pin_name "noda-static:${GIT_SHA}")"; do
+        if docker container inspect "${pin}" >/dev/null 2>&1; then
+            docker rm -f "${pin}" >/dev/null 2>&1 || true
+            log_info "本班 pin 移除: ${pin}" >&2
+        fi
+    done
+    return 0
+}
+
 # buildx_load_verified - buildx --load 后验证 tag 真落到 daemon（#1265 判例）：
 # 全 CACHED 构建时 naming done 但 tag 偶发未落（daemon 无此 tag → 部署段 compose
 # pull access denied → api 容器缺失、static nginx upstream 悬空 crash loop）。
@@ -386,11 +471,13 @@ _layer_want_static() { [ "$LAYER_FILTER" = "all" ] || [ "$LAYER_FILTER" = "stati
 # 不带病进部署段）。
 buildx_load_verified() {
     local tag="$1"; shift
+    _img_pin_stale_clean   # 入口先回收陈旧 pin（>PIN_MAX_AGE_H 孤儿，#41 兜底）
     if ! docker buildx build --load "$@"; then
         log_error "buildx 构建失败: ${tag}"
         return 1
     fi
     if docker image inspect "$tag" >/dev/null 2>&1; then
+        _img_pin_create "$tag"   # #41：立即停泊容器钉住引用，防空窗期 GC 清除
         return 0
     fi
     log_info "⚠️  buildx load 后 tag 未落 daemon（全 CACHED 丢 tag 判例），重试一次..."
@@ -400,6 +487,7 @@ buildx_load_verified() {
     fi
     if docker image inspect "$tag" >/dev/null 2>&1; then
         log_success "重试 load 后 tag 已落: ${tag}"
+        _img_pin_create "$tag"   # #41：同上，重试成功路径同样钉住
         return 0
     fi
     log_error "load 重试后 tag 仍未落 daemon: ${tag}（fail-fast，不进部署段）"
@@ -1816,6 +1904,11 @@ EOF
 # 官方镜像服务（Keycloak 等）跳过 SHA 镜像清理，仅清理 dangling images
 pipeline_cleanup()
 {
+    # 本班镜像 pin 移除（issue #41）：pin 只护 Build→Deploy 空窗，收尾即撤，
+    # 让后续 retention / prune 按常规语义回收；pin 名含本班 GIT_SHA，
+    # 并发在途班的 pin（各自 GIT_SHA）不受影响。GIT_SHA 未设时空转。
+    img_pin_cleanup
+
     # 官方镜像服务（Keycloak 等）不需要 SHA 镜像清理
     # S5 双容器：本 Mac 侧清理覆盖 noda-api / noda-static
     if [ -z "${SERVICE_IMAGE:-}" ]; then
