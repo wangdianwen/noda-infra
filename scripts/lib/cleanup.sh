@@ -161,7 +161,12 @@ cleanup_stopped_containers()
 
     log_info "清理超过 ${retention_hours} 小时的已停止容器..."
 
-    docker container prune -f --filter "until=${retention_hours}h" 2>/dev/null || true
+    # label!= 排除镜像 pin 容器（issue #41，2026-12-15）：buildx_load_verified 用
+    # 停泊容器 img-pin-* 钉住镜像引用防 Docker Desktop GC 清除；若被本 prune 误删
+    # （pin 活过 24h 时命中 until 过滤），镜像重新失去引用，防线失效。until 年龄
+    # 过滤本已不覆盖短命 pin，标签排除是显式双保险（与 docker_host_hygiene 共存
+    # 性核实项，见 pipeline-stages.sh 镜像 pin 防线注释）。
+    docker container prune -f --filter "until=${retention_hours}h" --filter "label!=noda.img-pin=1" 2>/dev/null || true
 
     log_success "已停止容器清理完成"
 }
