@@ -21,6 +21,7 @@ launchd 的 plist 是普通文件、可版本管理）。r4s 侧仍走 `deploy/c
 | noda.social.archive-sweep | 每天 09:30 | noda-social 档案清扫（`uv run social archive sweep`，cd noda-social） | noda-social xhs-ops/archive-sweep.log |
 | noda.social.journal-watchdog | 每小时 | noda-social journal watchdog（`scripts/journal_watchdog.py`，WorkingDirectory noda-social） | noda-social xhs-ops/watchdog.log |
 | com.noda.issue522.weeklyverify | 一次性（12-04 10:30，年历残座） | issue522 周五发送一次性复验（自删式）；#522 已于 2026-12-01 关单，2026-12-04 实跑因脚本语法错 exit 2（定性见退役记录），处置建议留业主拍板 | /tmp/issue522-weeklyverify.log |
+| com.noda.wiki-fetch | 每天 13:30（缺省，待业主定） | 百科 browser 模式取页（noda-apps/ops/wiki-fetch，#604；凭据 ~/.config/noda/wiki-fetch.env） | ~/.config/noda/wiki-fetch.log / .launchd.log |
 
 `reeval-timers/` 下是带日期的一次性复评提醒（TG 通知 noda-apps issue 数据窗到期），火过即失效，仅存档不复用。
 
