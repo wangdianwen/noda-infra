@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.noda.wiki-fetch</string>
+  <!-- 百科取页工具（noda-apps#604 计划 D）：凭据从 wiki-fetch.env 载入（不入库、不进命令行）；
+       输出并入工具自己的日志目录。节奏由业主定，缺省每天 13:30（预筛班 10:40 之后）。 -->
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>-c</string>
+    <string>set -a &amp;&amp; . "$HOME/.config/noda/wiki-fetch.env" &amp;&amp; set +a &amp;&amp; exec /opt/homebrew/bin/uv run python wiki_fetch.py &gt;&gt; "$HOME/.config/noda/wiki-fetch.stdout.log" 2&gt;&amp;1</string>
+  </array>
+  <key>WorkingDirectory</key><string>/Users/dianwenwang/Project/noda-apps/ops/wiki-fetch</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key><integer>13</integer>
+    <key>Minute</key><integer>30</integer>
+  </dict>
+  <key>StandardOutPath</key><string>/Users/dianwenwang/.config/noda/wiki-fetch.launchd.log</string>
+  <key>StandardErrorPath</key><string>/Users/dianwenwang/.config/noda/wiki-fetch.launchd.log</string>
+</dict>
+</plist>
