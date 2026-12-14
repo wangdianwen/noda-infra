@@ -3070,7 +3070,9 @@ pipeline_verify_static_preprod()
         class)   checks="https://class-preprod.noda.co.nz/en|class preprod 静态壳" ;;
         www)     checks="https://www-preprod.noda.co.nz/|www preprod 首页" ;;
         admin)   checks="https://admin-preprod.noda.co.nz/login|admin preprod 登录页" ;;
-        nearby)  checks="https://nearby-preprod.noda.co.nz/en|nearby preprod 静态壳" ;;
+        # 2026-12-14 #1819 判例：fa52815（#35 业主拍板接入）把 /en/ 剥前缀 map
+        # 接入 preprod nginx 后 /en 按设计 301 归一，探活改根路径（与 www 同式）
+        nearby)  checks="https://nearby-preprod.noda.co.nz/|nearby preprod 静态壳" ;;
         auth)    checks="https://auth-preprod.noda.co.nz/login|auth preprod 登录页" ;;
         comment) checks="https://comments-preprod.noda.co.nz/admin|comment preprod 占位页" ;;
         *)
