@@ -13,8 +13,11 @@ browser 源全部 200 无挑战（ARM64 Alpine + 系统 chromium + playwright py
   POST noda.co.nz/api/nearby/wiki/ingest                ← 送正文 / 上报失败
 ```
 
-合规红线（逐条复核口径）：**自报 UA**（`noda-wiki/1.0 (+https://noda.co.nz)` 追加
-在原生串后）、**无反检测**（普通 headless chromium，零 stealth、不点验证框）、
+合规红线（逐条复核口径）：**自报 UA**（缺省整串替换为声明式
+`noda-bot/1.0 (+https://noda.co.nz)`——headless 原生串带 HeadlessChrome 字样会被
+CF 403，2026-12-16 teara 对照实验实证；`WIKI_FETCH_UA=append` 可切回 Mac 版
+「原生串后追加 noda-wiki/1.0」口径）、**无反检测**（普通 headless chromium，零
+stealth、不点验证框、只动 UA 一处其余指纹不动）、
 **挑战即停**（命中即上报 challenge，服务端让主机冷却）、**正文不落盘**（容器无
 持久卷，正文只存在内存与那一次请求体；日志只记地址/结果/耗时）。内存限位
 `--memory=700m` 写死在包装器——OOM 只杀取页容器，不连坐 prod。
@@ -49,6 +52,8 @@ ssh r4s 'install -m 600 /dev/null /etc/noda/wiki-fetch.env'
 #   WIKI_FETCH_TOKEN=<Doppler noda/prd 同名 secret>
 #   WIKI_FETCH_IMAGE=wiki-fetch:<tag>
 #   WIKI_FETCH_LIMIT=50        # 选填，缺省 50；容器内硬顶 100（#666）
+#   WIKI_FETCH_UA=replace      # 选填，缺省 replace（声明式 bot UA）；append=Mac 口径
+#   WIKI_FETCH_UA_STRING=...   # 选填，replace 模式整串 UA（缺省 noda-bot/1.0）
 
 # 3) crontab（repo 改动合并进 main 后，r4s pull 再装，保持 repo=live 字节一致）
 ssh r4s "crontab -" < deploy/crontab-r4s-host

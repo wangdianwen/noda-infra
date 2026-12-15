@@ -23,12 +23,18 @@ Mac 版的同契约平移：管线只认两个接口，不变——
      profile 落 /tmp（容器一次性，--rm 即弃）。
   2. chromium 启动参数固定追加 --no-sandbox --disable-dev-shm-usage（root 容器
      + 64MB 默认 /dev/shm 的容器现实）。
-  3. HARD_LIMIT 200 → 100：noda-apps#666 服务端 fetch-queue 上限 100，客户端
+  3. UA 自报形式：缺省整串替换为声明式 `noda-bot/1.0 (+https://noda.co.nz)`
+     （WIKI_FETCH_UA=replace）——2026-12-16 r4s 实测：headless 原生串含
+     HeadlessChrome 字样会被 Cloudflare 403（追加式 403「Just a moment」，
+     整串声明式 200 全文，teara 对照实验）；声明式 bot UA 是更彻底的自报身份，
+     仍零反检测（无 stealth、其余指纹不动）。Mac 版的「原生串后追加」口径
+     保留为 WIKI_FETCH_UA=append（后缀仍 noda-wiki/1.0）。
+  4. HARD_LIMIT 200 → 100：noda-apps#666 服务端 fetch-queue 上限 100，客户端
      硬顶同步夹紧，避免两侧口径漂移。
-  4. RunConfig 缺省值面向容器：WIKI_FETCH_LOG 缺省 /dev/stdout（日志进 docker
+  5. RunConfig 缺省值面向容器：WIKI_FETCH_LOG 缺省 /dev/stdout（日志进 docker
      logs，由宿主包装器重定向 /var/log/noda-wiki-fetch.log，纳入既有 log-trim），
      WIKI_FETCH_PROFILE_DIR 缺省 /tmp/wiki-fetch-profile。
-其余（UA 自报、同主机间隔 ≥2s、挑战即停、正文不落盘、401 即停、退出码、
+其余（同主机间隔 ≥2s、挑战即停、正文不落盘、401 即停、退出码、
 --dry-run/--probe 语义）与 Mac 版逐字一致。
 
 用法（容器内）：
@@ -75,6 +81,12 @@ QUEUE_TIMEOUT_SECONDS = 30
 DEFAULT_CHROMIUM = "/usr/bin/chromium-browser"
 # root 容器必须 --no-sandbox；r4s docker 默认 /dev/shm=64MB，禁用 shm 以免爆
 CHROMIUM_ARGS = ("--no-sandbox", "--disable-dev-shm-usage")
+# UA 自报（身份声明，非伪装）：headless 原生串带 HeadlessChrome 字样会被 CF 403
+# （2026-12-16 teara 对照实验，见文件头注差异 3）——缺省整串替换为声明式 bot UA；
+# append = Mac 版口径（原生串后追加 noda-wiki/1.0）。
+UA_REPLACE = "replace"
+UA_APPEND = "append"
+DEFAULT_UA = "noda-bot/1.0 (+https://noda.co.nz)"
 
 # 挑战页 / 拦截页的可见文案。只看得到的内容；命中即停，不等待、不点选。
 CHALLENGE_MARKERS = (
@@ -213,11 +225,15 @@ class BrowserFetcher:
         headless: bool = True,
         ua_suffix: str = TOOL_VERSION,
         executable_path: str = DEFAULT_CHROMIUM,
+        ua_mode: str = UA_REPLACE,
+        ua_string: str = DEFAULT_UA,
     ):
         self.profile_dir = profile_dir
         self.headless = headless
         self.ua_suffix = ua_suffix
         self.executable_path = executable_path
+        self.ua_mode = ua_mode
+        self.ua_string = ua_string
         self._ctx = None
         self._page = None
 
@@ -233,11 +249,17 @@ class BrowserFetcher:
             args=list(CHROMIUM_ARGS),
         )
         self._page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
-        if self.ua_suffix:
-            # 身份自报：在原生 UA 串后面追加标识。client hints 不动（不改指纹）。
+        # 身份自报（只动 UA 串这一处，client hints 不动——不改其余指纹）：
+        # replace = 整串声明式 bot UA（缺省；headless 原生串带 HeadlessChrome
+        # 字样会被 CF 403）；append = Mac 版口径（原生串后追加 noda-wiki/1.0）。
+        if self.ua_mode == UA_APPEND and self.ua_suffix:
             native = self._page.evaluate("navigator.userAgent")
             cdp = self._ctx.new_cdp_session(self._page)
             cdp.send("Network.setUserAgentOverride", {"userAgent": f"{native} {self.ua_suffix}"})
+            self._page.goto("about:blank")
+        elif self.ua_mode == UA_REPLACE and self.ua_string:
+            cdp = self._ctx.new_cdp_session(self._page)
+            cdp.send("Network.setUserAgentOverride", {"userAgent": self.ua_string})
             self._page.goto("about:blank")
         return self
 
@@ -283,6 +305,8 @@ class RunConfig:
     headless: bool
     ua_suffix: str
     executable_path: str
+    ua_mode: str
+    ua_string: str
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "RunConfig":
@@ -290,6 +314,9 @@ class RunConfig:
         token = env.get("WIKI_FETCH_TOKEN", "").strip()
         if not token:
             raise ConfigError("缺 WIKI_FETCH_TOKEN（容器由 --env-file /etc/noda/wiki-fetch.env 注入）")
+        ua_mode = env.get("WIKI_FETCH_UA", UA_REPLACE).strip().lower()
+        if ua_mode not in (UA_REPLACE, UA_APPEND):
+            raise ConfigError(f"WIKI_FETCH_UA 只认 {UA_REPLACE} / {UA_APPEND}，收到 {ua_mode}")
         return cls(
             base=env.get("NODA_API_BASE", DEFAULT_BASE),
             token=token,
@@ -298,9 +325,12 @@ class RunConfig:
             # 容器缺省：stdout（进 docker logs → 宿主 /var/log/noda-wiki-fetch.log）
             log_path=Path(env.get("WIKI_FETCH_LOG", "/dev/stdout")),
             headless=env.get("WIKI_FETCH_HEADLESS", "") == "1",
-            # 置空 = 回退浏览器原生 UA（若追加标识后被拦，见 noda-apps README「UA 复验」）
+            # append 模式的后缀（Mac 版语义：置空 = 回退原生 UA）
             ua_suffix=env.get("WIKI_FETCH_UA_SUFFIX", TOOL_VERSION),
             executable_path=env.get("PLAYWRIGHT_EXECUTABLE_PATH", DEFAULT_CHROMIUM),
+            ua_mode=ua_mode,
+            # replace 模式的整串 UA（声明式 bot 身份；置空 = 回退原生 UA）
+            ua_string=env.get("WIKI_FETCH_UA_STRING", DEFAULT_UA),
         )
 
 
@@ -429,7 +459,14 @@ def resolve_limit(requested: int | None, env: dict[str, str] | None = None) -> i
 
 def probe(url: str, cfg: RunConfig) -> int:
     """单页试取：打印标题、字数、开头与判定，不上送。"""
-    with BrowserFetcher(cfg.profile_dir, headless=cfg.headless, ua_suffix=cfg.ua_suffix, executable_path=cfg.executable_path) as fx:
+    with BrowserFetcher(
+        cfg.profile_dir,
+        headless=cfg.headless,
+        ua_suffix=cfg.ua_suffix,
+        executable_path=cfg.executable_path,
+        ua_mode=cfg.ua_mode,
+        ua_string=cfg.ua_string,
+    ) as fx:
         got = fx.fetch(url)
     report = {
         "url": url,
@@ -440,7 +477,8 @@ def probe(url: str, cfg: RunConfig) -> int:
         "title": got.title,
         "chars": len(got.text),
         "head": got.text[:300],
-        "uaSuffix": cfg.ua_suffix,
+        "uaMode": cfg.ua_mode,
+        "ua": cfg.ua_string if cfg.ua_mode == UA_REPLACE else cfg.ua_suffix,
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if not got.error else 3
@@ -489,7 +527,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
-        with BrowserFetcher(cfg.profile_dir, headless=cfg.headless, ua_suffix=cfg.ua_suffix, executable_path=cfg.executable_path) as fx:
+        with BrowserFetcher(
+            cfg.profile_dir,
+            headless=cfg.headless,
+            ua_suffix=cfg.ua_suffix,
+            executable_path=cfg.executable_path,
+            ua_mode=cfg.ua_mode,
+            ua_string=cfg.ua_string,
+        ) as fx:
             summary = process_items(items, api, fx, log)
     except TokenError as e:
         print(f"令牌错误，本轮中止：{e}", file=sys.stderr)
