@@ -108,8 +108,12 @@ docker_build_running()
 jenkins_build_in_flight()
 {
     local resp
+    # 2026-12-15 弃用 tree= 折叠查询（同 fetch_jenkins_builds_cache：本控制器
+    # tree= 实测会塌缩/丢条目，building:true 被丢 = fail-open，会在审批门停驻的
+    # 班头顶清产物——#1743 判例复发通道，且审批等待班无进程引用、pgrep 兜不住）。
+    # 全量 api/json 可靠；不可达时下方按「可能有班次」fail-closed
     resp=$(curl -fsS --max-time 5 \
-        "$JENKINS_URL/job/noda-apps/api/json?tree=builds%5Bbuilding%5D%7B0,5%7D" 2>/dev/null) || {
+        "$JENKINS_URL/job/noda-apps/api/json" 2>/dev/null) || {
         log "  Jenkins API 不可达，保守按有 in-flight 班次处理"
         return 0
     }
@@ -312,9 +316,15 @@ clean_finished_build_products()
 # 不清（ws-3 #1779 SUCCESS 判例：AND 门宁严勿宽，留给完工清理由 #28 承担）。
 fetch_jenkins_builds_cache()
 {
+    # 2026-12-15 弃用 tree= 折叠查询：本控制器 tree= 参数实测会塌缩连续同值条目
+    # （当天 builds[number,building]{3} 的 tree 查询在 3 班在跑时只返回 1 条
+    # building=false 的班；带更多字段的 0..20 窗口甚至返回 0 条）——在途班被折叠掉
+    # 会让 live 集缺槽位，溢出清扫就把在途班 mid-build 连窝端（noda-apps #1841
+    # "missing workspace" 判例：ws-1@2 在 go test 中途被清）。全量 api/json 无此
+    # 问题（约 24KB）
     local resp
     resp=$(curl -fsS --max-time 5 \
-        "$JENKINS_URL/job/noda-apps/api/json?tree=builds%5Bnumber,building,result%5D%7B0,20%7D" 2>/dev/null) || return 1
+        "$JENKINS_URL/job/noda-apps/api/json" 2>/dev/null) || return 1
     printf '%s' "$resp" | grep -q '"number":' || return 1
     JENKINS_BUILDS_CACHE="$resp"
     return 0
@@ -428,7 +438,12 @@ clean_failed_slot_products()
 # 门：目录名 @ 前的槽位号无任何在途班次才回收——溢出目录只承载同奇偶班次，
 # 但「哪个在途班次落在溢出目录」从 API 得不到，故该槽位只要有在途班次就整体
 # 不动；builds 解析失败同样整函数跳过（fail-closed）。
-# 红线：ws-N@K@tmp 不碰（与其它 @tmp 一样有 r4s 隧道密钥）。
+# 三层防线（2026-12-15，#1841 mid-build 被清判例）：①live 集弃用会塌缩的 tree=
+# 查询；②pgrep 进程引用（@tmp 内进程命令行含目录名）；③mtime 宽限——API 判定
+# 与 pgrep 对 argv 无路径的子进程（go test/pnpm 子进程）全盲，目录树或 @tmp
+# durable 日志在宽限窗口内有任何写入即保留。
+# 红线：ws-N@K@tmp 不碰（与其它 @tmp 一样有 r4s 隧道密钥）。mtime 检查只读
+# 不改。
 clean_overflow_workspaces()
 {
     [ -d "$JENKINS_WS_ROOT" ] || return 0
@@ -448,6 +463,16 @@ clean_overflow_workspaces()
         log "  skip (builds parse failed, fail-closed)"
         return 0
     }
+    # 宽限参考文件：mtime 回拨到宽限窗口起点。-newer 做 mtime 比较跨 find 实现
+    # 通用（BSD find 与 bfs 的 -newermt 日期格式互不兼容，见下方说明）；核心
+    # 红线目录（@tmp）只读不碰
+    local _grace_min="${OVERFLOW_WS_GRACE_MIN:-15}"
+    local _ovf_marker="/tmp/.noda-ovf-grace-$$"
+    if ! { : > "$_ovf_marker" && touch -t "$(date -v-"$_grace_min"M +%Y%m%d%H%M 2>/dev/null ||
+        date -d "$_grace_min minutes ago" +%Y%m%d%H%M)" "$_ovf_marker"; }; then
+        log "  跳过（宽限参考文件创建失败，fail-closed）"
+        return 0
+    fi
     for ws in $cands; do
         ws="${ws%/}"; n=$(basename "$ws")
         slot="${n#ws-}"; slot="${slot%%@*}"
@@ -458,9 +483,20 @@ clean_overflow_workspaces()
         if pgrep -f "jenkins/noda-apps/${n}" >/dev/null 2>&1; then
             log "  保留 ${n}（有进程引用）"; continue
         fi
+        # mtime 宽限（2026-12-15，#1841 判例）：live 集来自 Jenkins API、pgrep 依赖
+        # 命令行含路径——go test/pnpm 等子进程 argv 只有命令无路径，两层判定都会
+        # 盲。目录树（含 @tmp 的 durable 日志，任一 sh 步骤期间持续追加）在宽限窗
+        # 口内有任何写入即视为在途，宁可保守（OVERFLOW_WS_GRACE_MIN 可调，默认 15）。
+        # 用参考文件 -newer 比较而非 -newermt：BSD find 只认 YYYYMMDDHHMM、bfs 只认
+        # ISO，参考文件法跨实现通用
+        if [ -n "$(find "$ws" "${ws}@tmp" -type f -newer "$_ovf_marker" -print -quit 2>/dev/null)" ]; then
+            log "  保留 ${n}（${_grace_min}min 内有文件写入，疑似在途班次）"
+            continue
+        fi
         log "  回收溢出工作区 ${n}（所在槽位 ws-${slot} 无在途班次）"
         do_rm "$ws"
     done
+    rm -f "$_ovf_marker"
     return 0
 }
 

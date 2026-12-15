@@ -101,6 +101,22 @@ echo "$REAL" > "$S/real.json"; echo "$BAD" > "$S/bad.json"; echo "$REAL2" > "$S/
 
 # shellcheck disable=SC1090
 . "$S/lib.sh"
+
+# pgrep 桩（2026-12-15）：溢出清扫的「进程引用」防线用 pgrep -f jenkins/noda-apps/
+# <目录名> 判占用——真机上同名目录的孤儿进程（当天 ws-1@2 的 git-ssh 挂死进程）
+# 会让该防线在测试里非确定命中，场景 F/I4 时过时不过。桩把 jenkins/noda-apps/
+# 前缀模式一律判无匹配（隔离真机状态），其余模式转发真 pgrep（场景 K 泳道
+# 进程引用用例依赖真 pgrep）。放在 . lib.sh 之后，避免被库内 PATH 重写覆盖
+mkdir -p "$S/bin"
+cat > "$S/bin/pgrep" <<'EOF'
+#!/bin/bash
+case "${*: -1}" in
+    jenkins/noda-apps/*) exit 1 ;;
+    *) exec /usr/bin/pgrep "$@" ;;
+esac
+EOF
+chmod +x "$S/bin/pgrep"
+export PATH="$S/bin:$PATH"
 # 注意：变量后紧跟全角括号必须写 ${var}，否则 bash 会把括号并进变量名（set -u 下报未定义）
 echo "被测脚本: ${SCRIPT}（默认 WS_SLOTS=${WS_SLOTS}）"
 
@@ -218,6 +234,10 @@ OV="ws-1@2/noda-apps/nearby/web/out/en.html"
 mkov() {   # 造一个带产物的溢出工作区（及其 @tmp 密钥目录）
     mk "$S/ws/$OV"; mk "$S/ws/ws-1@2/noda-apps/.git/HEAD"
     mk "$S/ws/ws-1@2@tmp/secretFiles/k"; mk "$S/ws/ws-1@tmp/secretFiles/k"
+    # 2026-12-15：夹具回拨到 2h 前——溢出清扫新增 mtime 宽限防线（15min 内有
+    # 文件写入=疑似在途），mk 刚造的文件是新鲜的会被宽限咬住；场景 H/I 单独造
+    # 新鲜写入来验证宽限，其余场景保持「陈旧→可回收」的既有语义
+    find "$S/ws/ws-1@2" "$S/ws/ws-1@2@tmp" -type f -exec touch -t "$(date -v-2H +%Y%m%d%H%M)" {} +
 }
 chkno() { O=$(DRY_RUN="" clean_overflow_workspaces 2>&1); chk "$1" "$2"; }
 
@@ -258,6 +278,31 @@ chkno "输出 fail-closed"                  'has "fail-closed" && ex "$OV"'
 echo; echo "【场景 I】没有溢出目录时静默返回（每小时恒跑，不刷日志）"
 seed
 chkno "无输出"                            '[ -z "$O" ]'
+
+echo; echo "【场景 I2】mtime 宽限：槽位无在途 + 目录树 15min 内有文件写入 → 保留（#1841 判例：tree= 塌缩与 pgrep 对 argv 无路径子进程全盲，写入活动是最后一道）"
+seed; api "$S/real2.json"; mkov
+mk "$S/ws/ws-1@2/noda-apps/node_modules/.cache/turbo/x"   # 新鲜写入 = 在途特征
+O=$(DRY_RUN="" clean_overflow_workspaces 2>&1)
+chk "ws-1@2 因目录树近期写入保留"          'has "保留 ws-1@2" && has "文件写入" && ex "$OV"'
+chk "ws-1@2@tmp 密钥目录仍在"              'ex "ws-1@2@tmp/secretFiles/k"'
+stop_api
+
+echo; echo "【场景 I3】mtime 宽限：@tmp durable 日志新写入也保留（任一 sh 步骤期间持续追加）"
+seed; api "$S/real2.json"; mkov
+mk "$S/ws/ws-1@2@tmp/durable-9/jenkins-log.txt"
+O=$(DRY_RUN="" clean_overflow_workspaces 2>&1)
+chk "ws-1@2 因 @tmp 日志写入保留"          'has "保留 ws-1@2" && has "文件写入" && ex "$OV"'
+stop_api
+
+echo; echo "【场景 I4】宽限窗口外（夹具 2h 前）且槽位无在途 → 照常回收（宽限不误伤既有语义）"
+seed; api "$S/real2.json"; mkov
+O=$(DRY_RUN="" clean_overflow_workspaces 2>&1)
+chk "ws-1@2 已回收"                        'gone "ws-1@2/noda-apps/.git/HEAD"'
+stop_api
+
+echo; echo "【场景 I5】needle：fetch 弃用 tree= 折叠查询 + 宽限防线在位"
+chk "disk-guard.sh 不再含 tree=builds 查询" '! grep -q "tree=builds" "$SCRIPT"'
+chk "含 mtime 宽限防线（newermt）"          'grep -q "newermt" "$SCRIPT"'
 
 echo; echo "【场景 J】与主仓平级的泳道 noda-apps-wt-*：超过 12h 的 dev 构建产物要清，新鲜的不动"
 LJ="noda-apps-wt-999-x/nearby/web"

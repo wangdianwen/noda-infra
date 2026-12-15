@@ -98,7 +98,8 @@ pipeline {
                     // 2026-12-15 提到门禁入口：原在门禁之后设置，排队中的班
                     // 列表页只显示裸构建号（#1840），看不出是什么产品在排队
                     currentBuild.displayName = "#${env.BUILD_NUMBER} ${params.PRODUCT}/${params.LAYER}" + (params.DEPLOY_MODE == 'fast' ? ' ⚡fast' : '')
-                    currentBuild.description = "产品 <b>${params.PRODUCT}</b> · 层 <b>${params.LAYER}</b>（api=后端 / static=前端 / all=一起） · 模式 ${params.DEPLOY_MODE}"
+                    // 描述用纯文本：列表 widget 对 HTML 转义，<b> 会原样露出（2026-12-15）
+                    currentBuild.description = "产品 ${params.PRODUCT} · 层 ${params.LAYER}（api=后端 / static=前端 / all=一起） · 模式 ${params.DEPLOY_MODE}"
                 }
                 // ⓪ Workspace 卫生（2026-11-08）：4 槽位轮换 + node_modules 常驻设计下，
                 //    构建产物会在槽位里跨班累积（实测 4 槽堆到 98G：各产品 .next/out、
