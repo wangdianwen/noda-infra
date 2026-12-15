@@ -69,6 +69,33 @@ crumb_header() {
 curl -s --max-time 10 "${AUTH[@]}" -c "$JAR" "$JENKINS/login" >/dev/null
 CRUMB=$(crumb_header)
 
+# 1.4 参数合法性预检（2026-12-15 snagme 实证）：PRODUCT/LAYER/MODE 必须在 job 的
+# Choice 选项列表内——非法选项值被 ChoiceParameterDefinition 校验直接 500，触发端
+# 只拿到裸 500 一头雾水。查询成功且明确不在列表才拒绝；查询失败/解析异常放行
+# （fail-open：Jenkins 是最终裁判，这里只做友好预检）
+CHOICES=$(curl -s --max-time 10 "${AUTH[@]}" -b "$JAR" \
+  "$JENKINS/job/$JOB/api/json?tree=property%5BparameterDefinitions%5Bname,choices%5D%5D" 2>/dev/null | python3 -c '
+import sys, json
+d = json.load(sys.stdin, strict=False)
+out = {}
+for prop in d.get("property") or []:
+    for pd in prop.get("parameterDefinitions") or []:
+        if pd.get("choices"):
+            out[pd["name"]] = pd["choices"]
+print("|".join([",".join(out.get("PRODUCT") or []), ",".join(out.get("LAYER") or []), ",".join(out.get("DEPLOY_MODE") or [])]))' 2>/dev/null || true)
+if [ -n "$CHOICES" ]; then
+  PC="$(echo "$CHOICES" | cut -d'|' -f1)"; LC="$(echo "$CHOICES" | cut -d'|' -f2)"; MC="$(echo "$CHOICES" | cut -d'|' -f3)"
+  BAD=""
+  case ",$PC," in *",$PRODUCT,"*) ;; *) [ -n "$PC" ] && BAD="PRODUCT=$PRODUCT" ;; esac
+  if [ -z "$BAD" ] && [ -n "$LC" ]; then case ",$LC," in *",$LAYER,"*) ;; *) BAD="LAYER=$LAYER" ;; esac; fi
+  if [ -z "$BAD" ] && [ -n "$MC" ]; then case ",$MC," in *",$MODE,"*) ;; *) BAD="DEPLOY_MODE=$MODE" ;; esac; fi
+  if [ -n "$BAD" ]; then
+    echo "⛔ 参数不在 job 选项列表：${BAD}——Choice 校验会 500，未触发"
+    echo "   合法 PRODUCT: $PC"
+    exit 1
+  fi
+fi
+
 # 1.5 同产品在途防堆班（2026-12-15 盘面战役）：同产品已有在途班时拒绝重复触发。
 # 门禁排队会把后班甩进溢出槽 ws-N@2（全新基座 ~4G）并叠出多个审批门，重试风暴
 # 时多班并存把 Data 卷压穿静态班 40G 门槛（当日五连败实证）。FORCE_TRIGGER=1

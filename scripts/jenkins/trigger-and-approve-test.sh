@@ -44,6 +44,9 @@ need "防堆班检查在位" "grep -q '拒绝堆班' $S"
 need "FORCE_TRIGGER 越过开关在位" "grep -q 'FORCE_TRIGGER:-' $S"
 need "防堆班查询用全量 api/json（不用会塌缩的 tree=）" "[ \$(grep -c 'job/\\\$JOB/api/json' \$S) -ge 1 ] && ! grep -qE 'tree=builds.*PRODUCT' \$S"
 need "防堆班拒绝时 TG 告警" "grep -q '触发被拒' \$S"
+need "参数合法性预检在位（Choice 校验 500 前置拦截）" "grep -q '参数不在 job 选项列表' \$S"
+need "预检 fail-open（查询失败放行）" "grep -q 'Jenkins 是最终裁判' \$S"
+need "预检查询括号已 URL 编码" "grep -q 'tree=property%5BparameterDefinitions%5Bname,choices%5D%5D' \$S"
 
 echo "== 防堆班 in-flight 解析行为（与脚本内 snippet 双向同步） =="
 PY_DUP='
