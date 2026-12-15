@@ -195,3 +195,16 @@
 #       脚本 r4s:/mnt/mmc1-4/System/Scripts/category-fallback-report.sh
 #       （存档 noda-infra deploy/category-fallback-report.sh）
 0 7 * * 0 /mnt/mmc1-4/System/Scripts/category-fallback-report.sh >> /var/log/noda-category-fallback.log 2>&1 && /mnt/mmc1-4/System/Scripts/hb ok r4s:category-fallback-report '0 7 * * 0' || /mnt/mmc1-4/System/Scripts/hb fail r4s:category-fallback-report '0 7 * * 0'
+
+# ===== 百科服务端取页班（noda-apps#659，2026-12-16 新增；#655 裁定弃 Mac 真实
+#       Chrome 工具，统一服务端 Playwright）=====
+#       一次性容器：队列 GET（空队列即 0 退出，不启 chromium）→ 逐页取 → ingest。
+#       内存限位 700m 写死在包装器（OOM 只杀取页容器，不连坐 prod）。配置
+#       /etc/noda/wiki-fetch.env（0600：WIKI_FETCH_TOKEN + WIKI_FETCH_IMAGE pin）。
+#       镜像构建：tar -C deploy/wiki-fetch -cf - . | ssh r4s "docker build -t wiki-fetch:<tag> -"
+#       脚本 deploy/wiki-fetch/wiki-fetch-run.sh（运行时真源
+#       r4s:/mnt/mmc1-4/System/Scripts/wiki-fetch-run.sh；守卫=load≥4 /
+#       MemAvailable<400MB / 容器名锁，跳过 exit 0 → hb ok）。13:30 取位 =
+#       #655 Mac 方案既定缺省节奏（节奏沿用，通道换服务端），避开 03:00-07:00
+#       运维密集窗（03:30 百度同步/04:45-05:30 清理快照清债）。
+30 13 * * * /mnt/mmc1-4/System/Scripts/wiki-fetch-run.sh >> /var/log/noda-wiki-fetch.log 2>&1 && /mnt/mmc1-4/System/Scripts/hb ok r4s:wiki-fetch '30 13 * * *' || /mnt/mmc1-4/System/Scripts/hb fail r4s:wiki-fetch '30 13 * * *'

@@ -4,6 +4,7 @@
 
 1. **noda-ops 容器构建文件**：`Dockerfile.noda-ops`、`entrypoint-ops.sh`、`supervisord.conf`、`crontab`（容器内 cron）
 2. **r4s 宿主运维脚本档案**：`/mnt/mmc1-4/System/Scripts/` 下全部 noda 运维脚本的版本化副本（2026-10-18 起收口，此前脚本只活在 r4s 本地、无版本管理）
+3. **wiki-fetch 服务端取页容器**（noda-apps#659，2026-12-16）：`wiki-fetch/`（Dockerfile ARM64 + 取页脚本 + cron 包装器；#655 裁定弃 Mac 真实 Chrome，统一服务端 Playwright，契约自 noda-apps ops/wiki-fetch 平移）
 
 ## 同步约定（硬规则）
 
@@ -38,6 +39,7 @@
 | `b2-quota-tg-guard.sh` | B2 免费额度配额守卫（TG 告警） | `20 5 * * *` | — |
 | `immich-thumb-heal.sh` | Immich 缩略图/元数据任务自愈（修 asset_job_status 不写的产品 bug，load>8 跳过） | `40 * * * *` | `/var/log/noda-immich-heal.log` |
 | `pipeline-resource-probe.sh` | 发布期资源探针（Jenkins 部署链路） | 发布时调用 | — |
+| `wiki-fetch-run.sh` | 百科服务端取页班包装器（noda-apps#659，存档 `deploy/wiki-fetch/`，运行时同路径）：资源守卫（load1≥4 / MemAvailable<400MB，跳过 exit 0）+ 容器名 `wiki-fetch-run` 即锁 → `docker run --rm --memory=700m` 一次性取页容器（队列 GET → 逐页取 → ingest；契约 = noda-apps ops/wiki-fetch 平移：自报 UA、同主机间隔 ≥2s、挑战即停、正文不落盘、401 即停；客户端硬顶 100 页，#666 口径）。配置 `/etc/noda/wiki-fetch.env`（0600，WIKI_FETCH_TOKEN + WIKI_FETCH_IMAGE 显式 pin）；镜像 `deploy/wiki-fetch/`（r4s 本地 build，arm64 原生） | `30 13 * * *` | `/var/log/noda-wiki-fetch.log` |
 | `issue1312-nightrun.sh` | issue1312 一次性夜跑工具（已完成，存档备查） | 无 | `/var/log/issue1312-nightrun.log` |
 
 ## 有意不入库的内容
