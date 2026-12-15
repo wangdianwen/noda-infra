@@ -7,11 +7,15 @@ browser 源全部 200 无挑战（ARM64 Alpine + 系统 chromium + playwright py
 平移到服务端实现。
 
 ```
-取页容器（一次性，--rm）
-  GET  noda.co.nz/api/nearby/wiki/fetch-queue?limit=N   ← 空队列即 0 退出（不启 chromium）
+取页容器（一次性，--rm，挂 noda-network）
+  GET  {NODA_API_BASE}/api/nearby/wiki/fetch-queue?limit=N   ← 空队列即 0 退出（不启 chromium）
   逐条：等主机间隔 ≥2s → chromium 取页 → 判挑战 → 抽正文
-  POST noda.co.nz/api/nearby/wiki/ingest                ← 送正文 / 上报失败
+  POST {NODA_API_BASE}/api/nearby/wiki/ingest                ← 送正文 / 上报失败
 ```
+
+API 面走 docker 内网直连 noda-api-prod:3014（`NODA_API_BASE` 指 noda-network
+地址；公网路径被前沿 CF bot 规则 403——urllib 默认 UA，2026-12-16 实测——API
+调用已带自报 UA 作回退，但部署口径=内网）。取页面走公网（目标源站本来就在墙外）。
 
 合规红线（逐条复核口径）：**自报 UA**（缺省整串替换为声明式
 `noda-bot/1.0 (+https://noda.co.nz)`——headless 原生串带 HeadlessChrome 字样会被
@@ -52,6 +56,9 @@ ssh r4s 'install -m 600 /dev/null /etc/noda/wiki-fetch.env'
 #   WIKI_FETCH_TOKEN=<Doppler noda/prd 同名 secret>
 #   WIKI_FETCH_IMAGE=wiki-fetch:<tag>
 #   WIKI_FETCH_LIMIT=50        # 选填，缺省 50；容器内硬顶 100（#666）
+#   NODA_API_BASE=http://noda-api-prod:3014
+#                              # 内网直连（容器挂 noda-network）；公网会被前沿
+#                              # CF bot 规则 403（urllib 默认 UA，2026-12-16 实测）
 #   WIKI_FETCH_UA=replace      # 选填，缺省 replace（声明式 bot UA）；append=Mac 口径
 #   WIKI_FETCH_UA_STRING=...   # 选填，replace 模式整串 UA（缺省 noda-bot/1.0）
 

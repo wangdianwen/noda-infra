@@ -160,15 +160,21 @@ class ApiClient:
         base: str,
         token: str,
         opener: Callable[[urllib.request.Request, float], tuple[int, bytes]] = _open_json,
+        user_agent: str = TOOL_VERSION,
     ):
         self.base = base.rstrip("/")
         self.token = token
         self._open = opener
+        # API 调用也自报身份：urllib 默认串（Python-urllib/3.11）会被前沿 CF 的
+        # bot 规则 403（2026-12-16 实测）；容器部署缺省走 noda-network 内网直连
+        # noda-api-prod:3014（NODA_API_BASE 指内网地址），公网是回退路径。
+        self.user_agent = user_agent
 
     def _call(self, method: str, path: str, payload: dict[str, Any] | None, timeout: float):
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
         req = urllib.request.Request(self.base + path, data=data, method=method)
         req.add_header("Authorization", f"Bearer {self.token}")
+        req.add_header("User-Agent", self.user_agent)
         if data is not None:
             req.add_header("Content-Type", "application/json")
         try:
