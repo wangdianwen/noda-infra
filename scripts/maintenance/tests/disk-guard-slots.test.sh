@@ -300,8 +300,9 @@ O=$(DRY_RUN="" clean_overflow_workspaces 2>&1)
 chk "ws-1@2 已回收"                        'gone "ws-1@2/noda-apps/.git/HEAD"'
 stop_api
 
-echo; echo "【场景 I5】needle：fetch 弃用 tree= 折叠查询 + 宽限防线在位"
-chk "disk-guard.sh 不再含 tree=builds 查询" '! grep -q "tree=builds" "$SCRIPT"'
+echo; echo "【场景 I5】needle：fetch 主查询为 tree=（2026-12-16 惰性桩回归修复）+ 塌缩防线 + 宽限防线在位"
+chk "fetch 以 tree= 字段查询为主查询（桩响应无 building 字段，tree= 强制实体化）" 'grep -q "tree=builds\[number,building,result\]" "$SCRIPT"'
+chk "含 max(number) 塌缩防线（12-15 误诊翻转：丢条目=在途槽失保护=#1841 通道）" 'grep -q "max_tree" "$SCRIPT" && grep -q "max_full" "$SCRIPT"'
 chk "含 mtime 宽限防线（newermt）"          'grep -q "newermt" "$SCRIPT"'
 
 echo; echo "【场景 J】与主仓平级的泳道 noda-apps-wt-*：超过 12h 的 dev 构建产物要清，新鲜的不动"
