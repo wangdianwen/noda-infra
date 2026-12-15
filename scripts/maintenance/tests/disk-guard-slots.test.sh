@@ -357,5 +357,51 @@ chk "没在 git 登记的同名目录保留"      'exp noda-apps-wt-993-plain/ne
 chk "被回收泳道的分支仍留在仓库里"     '$G -C "$R" rev-parse --verify -q issue-merged >/dev/null'
 kill "$BUSY" 2>/dev/null; wait "$BUSY" 2>/dev/null; BUSY=""
 
+# ---- Jenkins 家目录配额守卫（2026-12-15）：超限逐级回收，闲置克隆整体回检出 ----
+# 夹具落在 $HOME/.jenkins（HOME 已指向 $S/home），配额用 QUOTA_MB=1（1MB）压触发，
+# 克隆内塞 2MB payload 保证 used_kb 越限。OVERFLOW_WS_GRACE_MIN 压成 1440（1 天）
+# 让「2h 前写入」的旧克隆不被溢出清扫的宽限误判……不——宽限阈值越小越严，这里
+# 反过来：默认 15min > 夹具的 2h 陈旧度，宽限不影响旧克隆回收判定
+qmk() { mkdir -p "$(dirname "$1")"; : > "$1"; }
+
+echo; echo "【场景 L】配额达标（QUOTA_MB 巨大）：只报达标，不动任何目录"
+api "$S/real2.json"
+qmk "$S/home/.jenkins/noda-infra/ws-2/noda-apps/.git/HEAD"
+O=$(NODA_GUARD_JENKINS_QUOTA_MB=9999 enforce_jenkins_quota 2>&1)
+chk "报配额达标"                          'has "配额达标"'
+chk "noda-infra 克隆未动"                 '[ -e "$S/home/.jenkins/noda-infra/ws-2/noda-apps/.git/HEAD" ]'
+stop_api
+
+echo; echo "【场景 M】超配额：闲置克隆（2h 陈旧）回收、新鲜克隆宽限保留、apps 槽位红线不动"
+api "$S/real2.json"
+rm -rf "$S/home/.jenkins"
+qmk "$S/home/.jenkins/noda-infra/ws-2/noda-apps/.git/HEAD"          # 旧
+qmk "$S/home/.jenkins/noda-infra/ws-3/noda-apps/.git/HEAD"          # 新鲜（宽限护）
+qmk "$S/home/.jenkins/workspace/noda-doc-refresh/noda-apps/.git/HEAD"  # 旧
+qmk "$S/home/.jenkins/noda-apps/ws-1/noda-apps/nearby/web/src/a.tsx"   # apps 槽位红线
+dd if=/dev/zero of="$S/home/.jenkins/workspace/noda-doc-refresh/noda-apps/payload.bin" bs=1024 count=2048 2>/dev/null
+find "$S/home/.jenkins/noda-infra/ws-2" "$S/home/.jenkins/workspace" "$S/home/.jenkins/noda-apps" \
+     -type f -exec touch -t "$(date -v-2H +%Y%m%d%H%M)" {} +
+O=$(NODA_GUARD_JENKINS_QUOTA_MB=1 enforce_jenkins_quota 2>&1)
+chk "回收 noda-infra ws-2 旧克隆"         'has "配额回收闲置克隆 noda-infra/ws-2/noda-apps"'
+chk "回收 doc-refresh 旧克隆"             'has "配额回收闲置克隆 workspace/noda-doc-refresh/noda-apps"'
+chk "ws-3 新鲜克隆宽限保留"               'has "保留 noda-infra/ws-3/noda-apps" && has "文件写入"'
+chk "noda-infra ws-2 克隆已删"            '[ ! -e "$S/home/.jenkins/noda-infra/ws-2/noda-apps" ]'
+chk "doc-refresh 克隆已删"                '[ ! -e "$S/home/.jenkins/workspace/noda-doc-refresh/noda-apps" ]'
+chk "ws-3 新鲜克隆仍在"                   '[ -e "$S/home/.jenkins/noda-infra/ws-3/noda-apps/.git/HEAD" ]'
+chk "apps 槽位红线目录未动"               '[ -e "$S/home/.jenkins/noda-apps/ws-1/noda-apps/nearby/web/src/a.tsx" ]'
+stop_api
+
+echo; echo "【场景 N】超配额 + dry-run：只列将删，不动手"
+api "$S/real2.json"
+qmk "$S/home/.jenkins/noda-infra/ws-2/noda-apps/.git/HEAD"
+dd if=/dev/zero of="$S/home/.jenkins/noda-infra/ws-2/noda-apps/payload.bin" bs=1024 count=2048 2>/dev/null
+# payload 先建再统一回拨——宽限防线看 mtime，回拨后创建的文件会误触发「疑似在途」
+find "$S/home/.jenkins/noda-infra/ws-2" -type f -exec touch -t "$(date -v-2H +%Y%m%d%H%M)" {} +
+O=$(DRY_RUN=1 NODA_GUARD_JENKINS_QUOTA_MB=1 enforce_jenkins_quota 2>&1)
+chk "dry-run 只列将删"                    'has "将删除: $S/home/.jenkins/noda-infra/ws-2/noda-apps"'
+chk "dry-run 未删"                        '[ -e "$S/home/.jenkins/noda-infra/ws-2/noda-apps/.git/HEAD" ]'
+stop_api
+
 echo; printf '结果: %d 通过, %d 失败\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]

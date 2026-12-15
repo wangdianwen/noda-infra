@@ -55,6 +55,11 @@ WATERMARK_STATE_FILE="${HOME}/Library/Logs/noda-disk-watermark.state"
 WATERMARK_COOLDOWN_SEC="${NODA_WATERMARK_COOLDOWN_SEC:-21600}"   # 同级 6h 冷却
 # Jenkins builds 查询缓存（每轮取一次，供槽位终态判定复用）
 JENKINS_BUILDS_CACHE=""
+# Jenkins 家目录配额（2026-12-15 盘面战役）：~/.jenkins 总量硬顶，超限逐级回收。
+# 硬顶不可低于单班构建峰值（nearby 静态班 .next 14G + out 6.8G 必须容得下），
+# 默认 32G；NODA_GUARD_JENKINS_QUOTA_MB 直接给 MB（测试用），或 QUOTA_GB 给 GB。
+JENKINS_HOME_DIR="${NODA_GUARD_JENKINS_HOME:-${HOME}/.jenkins}"
+NODA_GUARD_JENKINS_QUOTA_MB="${NODA_GUARD_JENKINS_QUOTA_MB:-}"
 # 槽位轮换取模数——必须与 jenkins/Jenkinsfile.apps 的 customWorkspace
 # （BUILD_NUMBER % N）一致：本脚本靠「班次号 % N = 槽位」判定哪个槽位在途，
 # 不一致会把在途工作区当空闲清理（#1743 同类事故）。2026-12-13 由 4 收敛为 2（#32）。
@@ -629,6 +634,80 @@ tg_alert()
     return 0
 }
 
+# -------- Jenkins 家目录配额守卫（2026-12-15，noda-apps 盘面战役） --------
+# 背景：~/.jenkins 达 47G（槽位稳态 ~4G/槽 + 在途班产物峰值 + noda-infra 双槽
+# 克隆 8G + doc-refresh 克隆 4G + shared 功能数据 9.4G），Data 卷余量被压到
+# 静态班 40G 门槛之下反复拦班。配额语义：超限逐级回收——主流程既有的溢出槽/
+# 完工槽产物清理为第①级，本函数补第②级「闲置 job 的 noda-apps 克隆整体回收」
+# （下次构建 git 插件自动重检出，代价仅为重克隆几分钟）。
+# 红线：在途槽/在途克隆（mtime 宽限护住）、shared/（功能数据）、ws-N@K@tmp
+# （隧道密钥）、noda-apps 槽位的 node_modules 常驻（2026-10-01 决策——apps
+# 槽位克隆本函数永不整体删除，只有①级按既有清单清产物）。
+jenkins_home_used_kb()
+{
+    local kb
+    kb=$(du -sk "$JENKINS_HOME_DIR" 2>/dev/null | awk '{print $1}')
+    [ -n "$kb" ] || return 1
+    echo "$kb"
+}
+
+wipe_idle_clones()
+{
+    local grace_min="${OVERFLOW_WS_GRACE_MIN:-15}"
+    local marker="/tmp/.noda-quota-grace-$$"
+    if ! { : > "$marker" && touch -t "$(date -v-"$grace_min"M +%Y%m%d%H%M 2>/dev/null ||
+        date -d "$grace_min minutes ago" +%Y%m%d%H%M)" "$marker"; }; then
+        log "  跳过克隆回收（宽限参考文件创建失败，fail-closed）"
+        return 0
+    fi
+    local clone freed=0 before
+    for clone in "$JENKINS_HOME_DIR"/noda-infra/ws-*/noda-apps \
+                 "$JENKINS_HOME_DIR"/workspace/*/noda-apps; do
+        [ -d "$clone" ] || continue
+        if [ -n "$(find "$clone" -type f -newer "$marker" -print -quit 2>/dev/null)" ]; then
+            log "  保留 ${clone#"$JENKINS_HOME_DIR"/}（${grace_min}min 内有文件写入，疑似在途）"
+            continue
+        fi
+        before=$(du -sm "$clone" 2>/dev/null | awk '{print $1}')
+        log "  配额回收闲置克隆 ${clone#"$JENKINS_HOME_DIR"/}（约 ${before:-?}M，下次构建自动重检出）"
+        do_rm "$clone"
+        freed=$((freed + ${before:-0}))
+    done
+    rm -f "$marker"
+    [ "$freed" -gt 0 ] && log "  克隆回收合计释放约 ${freed}M"
+    return 0
+}
+
+enforce_jenkins_quota()
+{
+    local quota_mb="${NODA_GUARD_JENKINS_QUOTA_MB:-$(( ${NODA_GUARD_JENKINS_QUOTA_GB:-32} * 1024 ))}"
+    [ -d "$JENKINS_HOME_DIR" ] || return 0
+    local used_kb used_mb
+    used_kb=$(jenkins_home_used_kb) || { log "  跳过配额检查（du 测量失败，fail-closed）"; return 0; }
+    used_mb=$(( used_kb / 1024 ))
+    if [ "$used_kb" -le "$(( quota_mb * 1024 ))" ]; then
+        log "Jenkins 家目录配额达标: ~${used_mb}M / ${quota_mb}M"
+        return 0
+    fi
+    log "Jenkins 家目录超配额: ~${used_mb}M > ${quota_mb}M，逐级回收"
+    # ①既有清理的溢出槽级已在主流程恒跑；这里补完工槽产物级（健康水位下不跑，
+    #   配额超限即升级；自带三重门幂等可重入）
+    clean_finished_build_products
+    used_kb=$(jenkins_home_used_kb) || return 0
+    # ②闲置 job 克隆回收
+    if [ "$used_kb" -gt "$(( quota_mb * 1024 ))" ]; then
+        wipe_idle_clones
+        used_kb=$(jenkins_home_used_kb) || return 0
+    fi
+    used_mb=$(( used_kb / 1024 ))
+    if [ "$used_kb" -gt "$(( quota_mb * 1024 ))" ]; then
+        log "⚠️ 配额回收后仍超: ~${used_mb}M > ${quota_mb}M——剩余为 shared 功能数据/在途班/node_modules 常驻等红线项，需人工决策（重启清 swap / shallow clone 评估）"
+    else
+        log "配额回收完成: ~${used_mb}M / ${quota_mb}M"
+    fi
+    return 0
+}
+
 main()
 {
     rotate_log
@@ -668,6 +747,10 @@ main()
     [ "$clean_deep" -eq 1 ] && clean_jenkins_workspaces
     [ "$clean_deep" -eq 1 ] && clean_finished_build_products
     [ "$clean_deep" -eq 1 ] && clean_dev_build_outputs
+    # Jenkins 家目录配额守卫（2026-12-15）：~/.jenkins 硬顶（默认 32G），超限
+    # 升级完工槽产物清理 + 闲置 job 克隆回收。放在既有清理之后——它测的是
+    # 「清理后仍超配额」的残量并补第②级动作
+    enforce_jenkins_quota
 
     if [ "$clean_caches" -eq 1 ]; then
         free=$(free_gb)
