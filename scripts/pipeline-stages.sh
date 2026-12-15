@@ -3256,8 +3256,18 @@ prod_static_backend()
 }
 
 # stg_static_backend - 探测本机 preprod 静态后端（echo fs 或 s3）
+# 标记自愈（2026-12-16 发版门三连败判例 #1859-#1861）：外部清理把 shared/static-stg
+# 整目录删走时 .backend-fs 一起消失 → fs 后端被误判 s3 → 探测 8333，而 seaweedfs-stg
+# 容器在 #8 退役后已不存在 → Pre-prod 桶分支必败。仅当「目录在、标记缺、seaweedfs-stg
+# 容器不存在（退役终态）」三条件齐备时重建标记并告警；真要回退 s3 后端的人会先重建
+# seaweedfs-stg 容器，不会被误伤。
 stg_static_backend()
 {
+    if [ -d "$STG_STATIC_ROOT" ] && [ ! -f "$STG_STATIC_ROOT/.backend-fs" ] \
+        && ! docker inspect seaweedfs-stg >/dev/null 2>&1; then
+        : > "$STG_STATIC_ROOT/.backend-fs"
+        log_warn "STG_STATIC_ROOT 存在但 .backend-fs 缺失且 seaweedfs-stg 容器不存在——已重建 fs 后端标记（#1859-#1861 判例自愈）"
+    fi
     [ -f "$STG_STATIC_ROOT/.backend-fs" ] && echo fs || echo s3
 }
 
