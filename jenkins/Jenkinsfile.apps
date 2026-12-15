@@ -112,7 +112,8 @@ pipeline {
                     if [ -L noda-apps ]; then rm -f noda-apps; fi
                     rm -rf noda-apps/*/web/.next noda-apps/*/web/out \
                            noda-apps/e2e/playwright-report noda-apps/e2e/test-results \
-                           noda-apps/e2e/coverage docker/volumes/static-stg/sites/* \
+                           noda-apps/e2e/coverage noda-apps/e2e/gui-test-screenshots \
+                           docker/volumes/static-stg/sites/* \
                            2>/dev/null || true
                     echo "workspace 卫生清理完成：$(du -sh . | cut -f1)"
                 '''

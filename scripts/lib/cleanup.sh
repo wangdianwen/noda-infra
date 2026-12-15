@@ -257,7 +257,8 @@ cleanup_build_outputs()
     local before after
     before=$(du -sh "$apps_dir" 2>/dev/null | awk '{print $1}')
     find "$apps_dir" -type d \( -name out -o -name .next -o -name .turbo -o -name .swc -o -name dist \) -prune -exec rm -rf {} + 2>/dev/null || true
-    find "$apps_dir" -type d \( -name test-results -o -name playwright-report \) -prune -exec rm -rf {} + 2>/dev/null || true
+    find "$apps_dir" -type d \( -name test-results -o -name playwright-report \
+        -o -name gui-test-screenshots \) -prune -exec rm -rf {} + 2>/dev/null || true
     after=$(du -sh "$apps_dir" 2>/dev/null | awk '{print $1}')
     log_success "构建产物清理完成 (${before:-?} → ${after:-?})"
 }
