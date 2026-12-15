@@ -23,6 +23,18 @@
 #   调度已从每日 07:10 改为每小时（deployed plist 2026-12-01 起实际为
 #   StartInterval 3600，仓内 plist 本次同步收编，心跳描述 hourly）
 #
+# 2026-12-16 追补（builds API 惰性桩回归 + 中断克隆残留）：
+#   - 本控制器 api/json 全量查询开始返回 Run 惰性桩（仅 _class/number/url，
+#     无 building/result），槽位终态判定全变 UNKNOWN、in_flight 集恒空，
+#     三类 Jenkins 清理全被 fail-closed 跳过（当日 01:20 日志实证）。
+#     fetch_jenkins_builds_cache 改以 tree= 字段查询为主（强制实体化、字段
+#     齐全）+ 塌缩防线（与全量桩列表 max(number) 交叉核对，#1841 判例）。
+#   - failed 槽位深清增补中断克隆残留回收：git tmp_pack_* 临时 pack（ws-1
+#     #1853 拉取中断遗留 1.3G 判例）+ 「tmp_pack 存在且检出无有效 HEAD」
+#     的死克隆整体回收（下班次自动重克隆；有效克隆与源码红线不碰）。
+#   - 操作员手动入口：scripts/maintenance/jenkins-ws-deep-clean.sh（默认
+#     dry-run，复用本脚本库段同款三重门；调度仍由本脚本 hourly 恒跑承载）
+#
 # 红线（永不触碰，2026-10-25/27 清理纪要与保留规则）：
 #   - docker volume prune（dangling 卷 jenkins-gocache/jenkins-gomodcache 是
 #     Jenkins 构建缓存，勿删）
@@ -46,6 +58,15 @@ LOG_FILE="${HOME}/Library/Logs/noda-disk-guard.log"
 # NODA_GUARD_JENKINS_WS_ROOT 可覆盖（fixture 测试用，生产留空走默认路径）
 JENKINS_WS_ROOT="${NODA_GUARD_JENKINS_WS_ROOT:-${HOME}/.jenkins/noda-apps}"
 JENKINS_URL="${JENKINS_URL:-http://localhost:8080}"
+# Jenkins API 凭据（2026-12-16 tree= 字段查询优先走管理员凭据；文件 gitignore
+# 不入库，缺失时匿名查询——本控制器匿名 tree= 实测同样返回完整字段）
+JENKINS_ADMIN_ENV="${NODA_GUARD_JENKINS_ADMIN_ENV:-$(cd "$(dirname "${BASH_SOURCE:-$0}")" 2>/dev/null && pwd)/../jenkins/config/jenkins-admin.env}"
+JENKINS_ADMIN_USER=""; JENKINS_ADMIN_PASSWORD=""
+if [ -f "$JENKINS_ADMIN_ENV" ]; then
+    # shellcheck disable=SC1090
+    . "$JENKINS_ADMIN_ENV" 2>/dev/null || true
+fi
+
 PROJECT_HOME="${HOME}/Project"
 
 # ---- issue #29 AC① 水位两级阈值（env 可覆盖，供实测触发用；生产默认 15/8）----
@@ -103,6 +124,18 @@ do_rm()
 docker_build_running()
 {
     pgrep -f "docker build" >/dev/null 2>&1 || pgrep -f "docker.*buildx" >/dev/null 2>&1
+}
+
+# Jenkins API GET（$1=URL → stdout=响应体；失败输出空）。统一带 -g（禁 curl
+# URL 通配展开——tree= 查询含 []{}，不加 -g 直接报 bad range，2026-12-16 实证）；
+# 凭据可用时带 Basic Auth（匿名亦可用的控制器上等价）
+jenkins_api_get()
+{
+    if [ -n "$JENKINS_ADMIN_USER" ] && [ -n "$JENKINS_ADMIN_PASSWORD" ]; then
+        curl -fsgS --max-time 5 -u "$JENKINS_ADMIN_USER:$JENKINS_ADMIN_PASSWORD" "$1" 2>/dev/null
+    else
+        curl -fsgS --max-time 5 "$1" 2>/dev/null
+    fi
 }
 
 # Jenkins noda-apps 有 in-flight 班次（含停在 Human Approval 审批门的等待态）→ 真。
@@ -315,24 +348,53 @@ clean_finished_build_products()
 #   ③ 静默：30min 无文件活动 + .noda-locks-* 无 6.5h 内新鲜登记（审批门竞态
 #      防护，同 clean_finished_build_products）
 # 回收清单（可再生）：根 node_modules、.turbo/.swc、web/.next、web/out、
-# e2e/{node_modules,gui-test-screenshots,playwright-report,test-results,coverage}。
-# 红线（不删）：.git 克隆、源码与 public 资产、.noda-* 台账/锁、.superpowers、
-# @tmp（r4s 隧道密钥）、shared/（stg 静态根 9.2G 在役）。SUCCESS 等其他终态
-# 不清（ws-3 #1779 SUCCESS 判例：AND 门宁严勿宽，留给完工清理由 #28 承担）。
+# e2e/{node_modules,gui-test-screenshots,playwright-report,test-results,coverage}、
+# git 拉取临时 pack tmp_pack_*（2026-12-16 增）；检出目录「中断克隆签名」
+# （tmp_pack 残留 + 无有效 HEAD）时整目录回收、下班次自动重克隆（2026-12-16 增，
+# ws-1 #1853 判例：拉取中断遗留 1.3G tmp_pack + 半成品 .git，残留 HEAD 会让
+# 下班次检出二次失败）。
+# 红线（不删）：.git 克隆本体、源码与 public 资产、.noda-* 台账/锁（在 ws 根，
+# 不在检出目录内）、.superpowers、@tmp（r4s 隧道密钥）、shared/（stg 静态根
+# 在役）。SUCCESS 等其他终态不清（ws-3 #1779 SUCCESS 判例：AND 门宁严勿宽，
+# 留给完工清理由 #28 承担）。
 fetch_jenkins_builds_cache()
 {
-    # 2026-12-15 弃用 tree= 折叠查询：本控制器 tree= 参数实测会塌缩连续同值条目
-    # （当天 builds[number,building]{3} 的 tree 查询在 3 班在跑时只返回 1 条
-    # building=false 的班；带更多字段的 0..20 窗口甚至返回 0 条）——在途班被折叠掉
-    # 会让 live 集缺槽位，溢出清扫就把在途班 mid-build 连窝端（noda-apps #1841
-    # "missing workspace" 判例：ws-1@2 在 go test 中途被清）。全量 api/json 无此
-    # 问题（约 24KB）
-    local resp
-    resp=$(curl -fsS --max-time 5 \
-        "$JENKINS_URL/job/noda-apps/api/json" 2>/dev/null) || return 1
-    printf '%s' "$resp" | grep -q '"number":' || return 1
-    JENKINS_BUILDS_CACHE="$resp"
-    return 0
+    # 2026-12-16 判例（取代 12-15 口径——两者同根因，当时误诊为 tree= 塌缩）：
+    # 本控制器 api/json 全量查询返回 Run 惰性桩（仅 _class/number/url，无
+    # building/result；当日全量响应从 ~24KB 缩到 4.8KB）——12-15 观察到的
+    # 「tree= 塌缩/丢条目」与「全量可靠」实为 build 惰性加载状态的摆动：
+    # build 记录刚被加载进内存时全量查询有字段，控制器重启/久置后只剩桩。
+    # tree= 字段查询会强制实体化 build 对象、字段齐全（当日实测 building/
+    # result 正常）。查询策略：
+    #   ① 主查询 tree=builds[number,building,result]{0,30}——响应必须含
+    #      "building": 字段（桩没有，塌缩残缺也应没有），否则弃用；
+    #   ② 塌缩防线（#1841 判例）：与全量列表（桩也可靠提供 number）的
+    #      max(number) 交叉核对——tree 窗口最新班次号必须与全量一致，不一致
+    #      =丢条目 → fail-closed（在途班被折叠掉 = 槽位失去保护 = mid-build
+    #      被清的事故通道）；全量不可达无法核对时同样 fail-closed；
+    #   ③ tree= 无 building 字段时退回全量 api/json（仅当全量含 "building":
+    #      字段才可信——即 12-15 前的热行为）；
+    #   ④ 全部失败 → return 1，调用方整函数跳过（fail-closed，宁错过勿误删）
+    local full tree max_full max_tree
+    full=$(jenkins_api_get "$JENKINS_URL/job/noda-apps/api/json") || full=""
+    tree=$(jenkins_api_get \
+        "$JENKINS_URL/job/noda-apps/api/json?tree=builds[number,building,result]{0,30}") || tree=""
+    if [ -n "$tree" ] && printf '%s' "$tree" | grep -q '"building":'; then
+        max_tree=$(printf '%s' "$tree" | grep -o '"number":[0-9][0-9]*' | grep -o '[0-9][0-9]*' | sort -n | tail -1)
+        max_full=$(printf '%s' "$full" | grep -o '"number":[0-9][0-9]*' | grep -o '[0-9][0-9]*' | sort -n | tail -1)
+        if [ -n "$max_tree" ] && [ "$max_tree" = "$max_full" ]; then
+            JENKINS_BUILDS_CACHE="$tree"
+            return 0
+        fi
+        log "  builds 查询异常（tree 最新班次 ${max_tree:-无} ≠ 全量 ${max_full:-无}），fail-closed"
+        return 1
+    fi
+    if [ -n "$full" ] && printf '%s' "$full" | grep -q '"building":' \
+        && printf '%s' "$full" | grep -q '"number":[0-9]'; then
+        JENKINS_BUILDS_CACHE="$full"
+        return 0
+    fi
+    return 1
 }
 
 # 槽位最新班次状态（$1=槽位号；stdout: BUILDING|终态|UNKNOWN，无匹配班次则无输出）。
@@ -410,6 +472,21 @@ clean_failed_slot_products()
             continue
         fi
         freed_mb=0
+        # 中断克隆恢复（2026-12-16 增）：检出目录同时满足 ①含 git 拉取临时
+        # pack（tmp_pack_*，中断克隆的签名残留）②无有效 HEAD（半成品克隆）
+        # → 整目录按可再生残留回收（下班次自动重克隆）。双信号缺一不可——
+        # 有效克隆（HEAD 可解析）即使有 tmp_pack 也只清临时件本身（见下方
+        # 清扫），源码永不因本分支被删。.noda-* 台账在 ws 根，不受影响。
+        local co="$ws/noda-apps" dead_clone=""
+        if [ -d "$co" ] && command -v git >/dev/null 2>&1 \
+            && [ -n "$(find "$co" -maxdepth 5 -type f -name 'tmp_pack_*' -print -quit 2>/dev/null)" ] \
+            && ! git -C "$co" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+            sz=$(du -sk "$co" 2>/dev/null | awk '{print $1}')
+            log "  深清 $(basename "$ws")（槽位终态 ${state}）: ${co#"$JENKINS_WS_ROOT"/} 整目录（中断克隆：tmp_pack 残留+无有效 HEAD，$(( ${sz:-0} / 1024 ))MB，下班次重克隆）"
+            do_rm "$co"
+            freed_mb=$(( freed_mb + ${sz:-0} / 1024 ))
+            dead_clone=1
+        fi
         for t in "$ws"/noda-apps/node_modules \
                  "$ws"/noda-apps/.turbo "$ws"/noda-apps/.swc \
                  "$ws"/noda-apps/*/web/.next "$ws"/noda-apps/*/web/out \
@@ -424,6 +501,17 @@ clean_failed_slot_products()
             do_rm "$t"
             freed_mb=$(( freed_mb + ${sz:-0} / 1024 ))
         done
+        # git 拉取临时 pack 清扫（2026-12-16 增）：tmp_pack_* 是可再生的拉取
+        # 中间态（与 node_modules 同类），.git 红线保的是克隆本体；仅回收
+        # 30min 前的陈旧件（活拉取的 mtime 新鲜，会被本槽位的静默门挡在前面）
+        if [ -z "$dead_clone" ]; then
+            for pack in $(find "$ws" -maxdepth 6 -type f -name 'tmp_pack_*' -mmin +30 2>/dev/null); do
+                sz=$(du -sk "$pack" 2>/dev/null | awk '{print $1}')
+                log "  深清 $(basename "$ws")（槽位终态 ${state}）: ${pack#"$JENKINS_WS_ROOT"/}（$(( ${sz:-0} / 1024 ))MB，git 中断拉取残留）"
+                do_rm "$pack"
+                freed_mb=$(( freed_mb + ${sz:-0} / 1024 ))
+            done
+        fi
         if [ "$freed_mb" -gt 0 ]; then
             log "  $(basename "$ws") 深清完成，回收约 ${freed_mb}MB"
         else
