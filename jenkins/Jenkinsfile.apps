@@ -168,7 +168,14 @@ pipeline {
                     checkout([
                         $class: 'GitSCM',
                         branches: [[name: '*/main']],
-                        extensions: [[$class: 'CleanBeforeCheckout']],
+                        extensions: [
+                            [$class: 'CleanBeforeCheckout'],
+                            // 浅克隆（2026-12-15 盘面战役）：.git 全历史 2.1G/槽 ×5 处
+                            // ≈10G，管线只用 rev-parse HEAD（无 log/tag/diff 依赖，
+                            // 已 grep 确认）。#22 防线要的是「真实克隆」而非「全历史」，
+                            // shallow 语义不变
+                            [$class: 'CloneOption', shallow: true, noTags: true, depth: 1],
+                        ],
                         userRemoteConfigs: [[
                             url: 'git@github.com:wangdianwen/noda-apps.git',
                             credentialsId: 'noda-apps-git-credentials'

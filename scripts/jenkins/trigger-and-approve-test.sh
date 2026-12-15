@@ -39,6 +39,29 @@ need "HTML 抓 id 旧法已移除" "! grep -qE 'grep -oE .\[a-zA-Z0-9\].*submit'
 # ⑦ AUTO_APPROVE 开关与 TG 通知挂钩（卡死/失败必须有人知道）
 need "AUTO_APPROVE 默认关(守望人工审批)" "grep -q 'AUTO_APPROVE:-0' $S"
 need "TG 通知挂钩≥3 处" "[ \$(grep -c 'tg-notify.sh' $S) -ge 3 ]"
+# ⑧ 同产品在途防堆班（2026-12-15 盘面战役：五连败重试风暴把溢出槽与审批门堆爆）
+need "防堆班检查在位" "grep -q '拒绝堆班' $S"
+need "FORCE_TRIGGER 越过开关在位" "grep -q 'FORCE_TRIGGER:-' $S"
+need "防堆班查询用全量 api/json（不用会塌缩的 tree=）" "[ \$(grep -c 'job/\\\$JOB/api/json' \$S) -ge 1 ] && ! grep -qE 'tree=builds.*PRODUCT' \$S"
+need "防堆班拒绝时 TG 告警" "grep -q '触发被拒' \$S"
+
+echo "== 防堆班 in-flight 解析行为（与脚本内 snippet 双向同步） =="
+PY_DUP='
+import sys, json
+d = json.load(sys.stdin, strict=False)
+hits = []
+for b in d.get("builds", []):
+    if not b.get("building"):
+        continue
+    for a in b.get("actions") or []:
+        for p in a.get("parameters") or []:
+            if p.get("name") == "PRODUCT" and p.get("value") == sys.argv[1]:
+                hits.append(str(b["number"]))
+print(",".join(hits[:5]))'
+P_DUP='{"builds":[{"number":1845,"building":true,"actions":[{"parameters":[{"name":"PRODUCT","value":"nearby"}]}]},{"number":1846,"building":true,"actions":[{"parameters":[{"name":"PRODUCT","value":"nearby"}]}]},{"number":1847,"building":false,"actions":[{"parameters":[{"name":"PRODUCT","value":"nearby"}]}]},{"number":1848,"building":true,"actions":[{"parameters":[{"name":"PRODUCT","value":"snagme"}]}]}]}'
+need "在途同产品班全部命中（完工班不命中）" "printf '%s' \"\$P_DUP\" | python3 -c \"\$PY_DUP\" nearby 2>/dev/null | grep -qx '1845,1846'"
+need "异产品不命中" "printf '%s' \"\$P_DUP\" | python3 -c \"\$PY_DUP\" snagme 2>/dev/null | grep -qx '1848'"
+need "无在途返回空" "[ -z \"\$(printf '%s' \"\$P_DUP\" | python3 -c \"\$PY_DUP\" nosuch 2>/dev/null)\" ]"
 # ⑤ macOS bash 3.2 会把紧跟 $VAR 的多字节字符并进变量名（实弹抓过：$MODE）→ unbound）
 if python3 - "$S" << 'PYEOF'
 import re, sys

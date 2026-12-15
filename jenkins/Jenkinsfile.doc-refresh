@@ -58,6 +58,11 @@ pipeline {
                     checkout([
                         $class: 'GitSCM',
                         branches: [[name: params.BRANCH]],
+                        extensions: [
+                            // 浅克隆（2026-12-15 盘面战役）：doc-refresh 工作区克隆 ~4G
+                            // 主要是全历史 .git；管线只用文件内容与 HEAD，无需历史
+                            [$class: 'CloneOption', shallow: true, noTags: true, depth: 1],
+                        ],
                         userRemoteConfigs: [[
                             url: 'git@github.com:wangdianwen/noda-apps.git',
                             credentialsId: 'noda-apps-git-credentials'

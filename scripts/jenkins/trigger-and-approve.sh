@@ -69,6 +69,32 @@ crumb_header() {
 curl -s --max-time 10 "${AUTH[@]}" -c "$JAR" "$JENKINS/login" >/dev/null
 CRUMB=$(crumb_header)
 
+# 1.5 同产品在途防堆班（2026-12-15 盘面战役）：同产品已有在途班时拒绝重复触发。
+# 门禁排队会把后班甩进溢出槽 ws-N@2（全新基座 ~4G）并叠出多个审批门，重试风暴
+# 时多班并存把 Data 卷压穿静态班 40G 门槛（当日五连败实证）。FORCE_TRIGGER=1
+# 显式越过（脚本化退避重试自行控制节奏时用）。查询用全量 api/json——tree= 在
+# 本控制器实测会塌缩丢条目（同日 disk-guard 判例），防堆班漏判等于没防
+if [ -z "${FORCE_TRIGGER:-}" ]; then
+  INFLIGHT=$(curl -s --max-time 10 "${AUTH[@]}" -b "$JAR" "$JENKINS/job/$JOB/api/json" | python3 -c '
+import sys, json
+d = json.load(sys.stdin, strict=False)
+hits = []
+for b in d.get("builds", []):
+    if not b.get("building"):
+        continue
+    for a in b.get("actions") or []:
+        for p in a.get("parameters") or []:
+            if p.get("name") == "PRODUCT" and p.get("value") == sys.argv[1]:
+                hits.append(str(b["number"]))
+print(",".join(hits[:5]))' "$PRODUCT" 2>/dev/null || true)
+  if [ -n "$INFLIGHT" ]; then
+    echo "⛔ 同产品 ${PRODUCT} 已有在途班（#${INFLIGHT%%,*} 等），拒绝堆班——等它完工/审批后再触发"
+    echo "   （确要叠加请 FORCE_TRIGGER=1 重跑；盲目堆班会叠审批门并挤爆溢出槽）"
+    "$DIR/tg-notify.sh" "⛔ ${PRODUCT}/${LAYER}/${MODE} 触发被拒：同产品在途班 #${INFLIGHT%%,*}（防堆班）" || true
+    exit 1
+  fi
+fi
+
 # 2. 触发：Location 头 = 我们的队列项（出队后即本次请求的构建号）
 HTTP=$(curl -s "${AUTH[@]}" -b "$JAR" -H "$CRUMB" -X POST \
   "$JENKINS/job/$JOB/buildWithParameters" \
