@@ -133,6 +133,8 @@ services:
       # 槽位无关——build 1165 实证工作区级根会被 checkout 清空致探活 404）；
       # 手动 compose 不带 env 时回落仓库内 ./volumes/static-stg（自包含开发模式）
       - ${STG_STATIC_ROOT:-./volumes/static-stg}/cdn:/data/blobstore
+      # #635 商户提报图片暂存（可写；与 prod 容器内路径一致 /data/merchant-submissions）
+      - ./volumes/merchant-submissions:/data/merchant-submissions
     tmpfs:
       - /tmp
       - /app/crawl-output:uid=1001,gid=1001,mode=0755
