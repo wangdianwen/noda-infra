@@ -81,27 +81,25 @@ pipeline {
     }
 
     stages {
-        stage('Build') {
+        // Queue Gate 独立成 stage（2026-12-15 拆分）：原收敛在 Build stage 内部，
+        // 排队中的班 stage 呈现「Build 进行中」，同产品堆班时列表页 3 个绿色班并排
+        // 被误读成锁失效/并发失控（当日 #1839/#1840/#1841 三班并排实证，实际是
+        // 1 真构建 + 2 门禁排队）。拆分后 stage 名即状态：等待中的班当前 stage
+        // 显示 Queue Gate，一眼分清「真构建」与「排队等锁」。
+        stage('Queue Gate · 同产品排队') {
             options {
-                // 队列门禁等待 + checkout + preflight + docker build（Mac）+
-                // 静态产物构建。近 9 班实测 9.5~12.4m，20m 封顶留 ~8m 余量；
-                // 2026-11-07 由 45m 收紧——#1264 网络挂死 38min 实证需更早止损
-                // （外层 curl 已另加 max-time 300 根修，超时层是最后防线）
-                // 2026-12-12 上调 30m：目录扩容后 nearby 静态班实测 .next 14G +
-                // out 6.8G（23022 页 + 8500+ 图），SSG 生成 3.5m + 导出 ~5m，
-                // 20m 已在 #1764/#1767 两班吃穿（盘面健康时也逼近上限）；
-                // 2026-12-13 上调 45m：#1781/#1782 两班 30m 超时 ABORTED（#1781
-                // IO 竞争拖慢、#1782 盘面 33Gi 基线干净仍 30.3m 吃穿——批量
-                // 增长后 30m 名义余量仅 3.5m，容差不设防）；#1264 形态挂死
-                // 止损由 45m 兜底（外层 curl max-time 300 根修不变）。
-                // 2026-12-13 上调 60m：#1786 Build 45.3m 撞 45m 闸 ABORTED（批22
-                // 同量级增量反比 #1785 的 24m 翻倍——swap 22.7G 满压下 SSG 页
-                // 面翻转变慢，本轮零本地 IO 竞争已排除串行纪律问题；宿主重启
-                // 清 swap 属业主拍板项，闸值先行容差）；挂死止损由外层 curl
-                // max-time 300 兜底不变。
-                timeout(time: 60, unit: 'MINUTES')
+                // 队列门禁 900s + 资源门禁 900s（RESOURCE_GATE_WAIT_SECONDS 默认
+                // 同级）满打 30m，+5m 容差封顶；workspace 卫生秒级不计
+                timeout(time: 35, unit: 'MINUTES')
             }
             steps {
+                script {
+                    // Stage View / Job 页一眼看出这次发布是什么。
+                    // 2026-12-15 提到门禁入口：原在门禁之后设置，排队中的班
+                    // 列表页只显示裸构建号（#1840），看不出是什么产品在排队
+                    currentBuild.displayName = "#${env.BUILD_NUMBER} ${params.PRODUCT}/${params.LAYER}" + (params.DEPLOY_MODE == 'fast' ? ' ⚡fast' : '')
+                    currentBuild.description = "产品 <b>${params.PRODUCT}</b> · 层 <b>${params.LAYER}</b>（api=后端 / static=前端 / all=一起） · 模式 ${params.DEPLOY_MODE}"
+                }
                 // ⓪ Workspace 卫生（2026-11-08）：4 槽位轮换 + node_modules 常驻设计下，
                 //    构建产物会在槽位里跨班累积（实测 4 槽堆到 98G：各产品 .next/out、
                 //    e2e 报告、ws 内 docker/volumes/static-stg 桶镜像）。此步只删可
@@ -135,11 +133,32 @@ pipeline {
                         pipeline_resource_gate
                     '''
                 }
-                script {
-                    // Stage View / Job 页一眼看出这次发布是什么
-                    currentBuild.displayName = "#${env.BUILD_NUMBER} ${params.PRODUCT}/${params.LAYER}" + (params.DEPLOY_MODE == 'fast' ? ' ⚡fast' : '')
-                    currentBuild.description = "产品 <b>${params.PRODUCT}</b> · 层 <b>${params.LAYER}</b>（api=后端 / static=前端 / all=一起） · 模式 ${params.DEPLOY_MODE}"
-                }
+            }
+        }
+
+        stage('Build') {
+            options {
+                // checkout + preflight + docker build（Mac）+ 静态产物构建。
+                // 近 9 班实测 9.5~12.4m，20m 封顶留 ~8m 余量；
+                // 2026-11-07 由 45m 收紧——#1264 网络挂死 38min 实证需更早止损
+                // （外层 curl 已另加 max-time 300 根修，超时层是最后防线）
+                // 2026-12-12 上调 30m：目录扩容后 nearby 静态班实测 .next 14G +
+                // out 6.8G（23022 页 + 8500+ 图），SSG 生成 3.5m + 导出 ~5m，
+                // 20m 已在 #1764/#1767 两班吃穿（盘面健康时也逼近上限）；
+                // 2026-12-13 上调 45m：#1781/#1782 两班 30m 超时 ABORTED（#1781
+                // IO 竞争拖慢、#1782 盘面 33Gi 基线干净仍 30.3m 吃穿——批量
+                // 增长后 30m 名义余量仅 3.5m，容差不设防）；#1264 形态挂死
+                // 止损由 45m 兜底（外层 curl max-time 300 根修不变）。
+                // 2026-12-13 上调 60m：#1786 Build 45.3m 撞 45m 闸 ABORTED（批22
+                // 同量级增量反比 #1785 的 24m 翻倍——swap 22.7G 满压下 SSG 页
+                // 面翻转变慢，本轮零本地 IO 竞争已排除串行纪律问题；宿主重启
+                // 清 swap 属业主拍板项，闸值先行容差）；挂死止损由外层 curl
+                // max-time 300 兜底不变。
+                // 2026-12-15 拆出 Queue Gate stage（门禁/卫生/displayName 前移），
+                // 本 stage 预算纯构建，60m 不变。
+                timeout(time: 60, unit: 'MINUTES')
+            }
+            steps {
                 // CI 防线：workspace 内的 noda-apps 若是指向本地工作区的符号链接，
                 // 会构建未提交代码且 cleanup 误删本地 node_modules——必须用真实 checkout
                 sh 'if [ -L noda-apps ]; then rm -f noda-apps && echo "⚠️ 已移除 noda-apps 符号链接（CI 禁用本地工作区直连）"; fi'

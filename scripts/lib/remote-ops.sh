@@ -315,6 +315,7 @@ acquire_deploy_lock()
     #   (c) 属主在跑 → 正常等待（真正的互斥）
     # 30 分钟陈旧自愈保留为 Jenkins API 不可达时的最后兜底。
     local elapsed=0 owner owner_url="${BUILD_URL:-}"
+    local hb_wait="${NODA_LOCK_HEARTBEAT_SEC:-30}"
     while [ $elapsed -lt $max_wait ]; do
         if remote_exec "mkdir $lock_file 2>/dev/null || exit 1; echo '${owner_url:-noda-local}' > $lock_file/owner 2>/dev/null; true"; then
             log_success "部署锁获取成功 [$lock_name]"
@@ -324,7 +325,11 @@ acquire_deploy_lock()
             [ -n "${NODA_LOCK_REGISTRY:-}" ] && echo "$lock_name" >>"$NODA_LOCK_REGISTRY"
             return 0
         fi
-        owner=$(remote_exec "cat $lock_file/owner 2>/dev/null" | tail -n 1)
+        # 属主读取失败（owner 文件不存在）不得让本函数在 set -e + pipefail 语境
+        # 下意外终止——Jenkins sh 默认 -xe 无 pipefail 不受影响，但脚本调用方与
+        # 测试普遍 set -euo pipefail（2026-12-15 测试实证：静默 rc=1 死亡）。
+        # || true 在管道首段就地兜底，pipefail 永远看不到非零，空值语义不变
+        owner=$( { remote_exec "cat $lock_file/owner 2>/dev/null" || true; } | tail -n 1 )
         if [ -n "$owner_url" ] && [ "$owner" = "$owner_url" ]; then
             log_info "部署锁 [$lock_name] 属主是本构建（重取幂等通过）"
             [ -n "${NODA_LOCK_REGISTRY:-}" ] && echo "$lock_name" >>"$NODA_LOCK_REGISTRY"
@@ -346,6 +351,14 @@ acquire_deploy_lock()
         if remote_exec "test -d $lock_file && test \$(find $lock_file -mmin +30 2>/dev/null | grep -c .) -gt 0 2>/dev/null"; then
             log_warn "部署锁 [$lock_name] 已滞留超 30 分钟（疑似硬杀泄漏），强制抢占"
             remote_exec "rm -rf $lock_file 2>/dev/null || true"
+        fi
+        # 等待可见性心跳（2026-12-15）：正常互斥等待路径原本全程静默 sleep 5，
+        # 排队中的班在 console 零输出、列表页却显示绿色 Building，被误读成锁失效
+        # （当日 3 班并排实证）。每 30s 一条——在等什么/已等多久/持有者是谁；
+        # elapsed=0 首拍即打，锁空闲立即获取的路径完全不经过这里，零噪音。
+        # 模式移植自 batch-release.sh 的 beat 三件套（用户硬要求：等待必须可见）
+        if [ "${hb_wait}" -gt 0 ] && [ $((elapsed % hb_wait)) -eq 0 ]; then
+            log_info "⏳ 部署锁 [$lock_name] 等待中 | 已等 ${elapsed}s/上限 ${max_wait}s | 持有者 ${owner:-未知}"
         fi
         sleep 5
         elapsed=$((elapsed + 5))
