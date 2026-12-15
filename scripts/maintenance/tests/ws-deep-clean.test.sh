@@ -85,6 +85,8 @@ seed() {   # $1=ws-0 槽位最新终态 (FAILURE|ABORTED|SUCCESS) 前置：ws-0=
     big "$R/$R1/node_modules/.pnpm/z.js" 1024
     mk "$R/ws-1/noda-apps/nearby/web/src/app.tsx"
     mk "$R/ws-1@tmp/secretFiles/k"
+    mk "$R/shared/static-stg/blob.bin"                  # shared/ 红线（#29：STG_STATIC_ROOT）
+    mk "$R/shared/.backend-fs"                          # shared/ 红线（stg 后端标记，2026-12-16 判例）
     # 全部 mtime 回拨 2h：过「30min 内有文件活动」静默门；锁登记单独回拨 7h
     # （>6.5h 锁新鲜度门——2h 的锁会被判定「班次或停审批门」而整槽跳过）
     find "$R" -type f -exec touch -t "$(date -v-2H +%Y%m%d%H%M)" {} + 2>/dev/null
@@ -164,6 +166,7 @@ chk "ws-0@tmp 密钥红线保留"             'ex "ws-0@tmp/secretFiles/k"'
 chk "ws-1 在役（BUILDING）未动：克隆在"  'ex "$R1/.git/HEAD"'
 chk "ws-1 在役未动：node_modules 在"    'ex "$R1/node_modules/.pnpm/z.js"'
 chk "ws-1 跳过行注明在跑"               'has "ws-1" && has "在跑"'
+chk "shared/ 红线不动（STG 静态根）"      'ex "shared/static-stg/blob.bin" && ex "shared/.backend-fs"'
 stop_api
 
 echo; echo "【场景 C】--apply：有效克隆 + tmp_pack → 只清临时件与产物，克隆与源码保留"
@@ -207,6 +210,37 @@ O=$(bash "$TOOL" --apply 2>&1); rc=$?
 chk "退出码 1（fail-closed）"           '[ "$rc" = 1 ]'
 chk "输出塌缩异常说明"                    'has "查询异常"'
 chk "在役班次所在槽位产物未被误清（#1841 通道封死）" 'ex "$R1/node_modules/.pnpm/z.js" && ex "$R0/.git/objects/pack/tmp_pack_dead0"'
+chk "shared/ 红线不动（fail-closed 轮同样不碰）"      'ex "shared/static-stg/blob.bin" && ex "shared/.backend-fs"'
+stop_api
+
+echo; echo "【场景 H】shared 红线守卫①：ws-N 目录名合法但实体 symlink→shared → 终态门之前物理层拒绝"
+seed
+mk "$S/ws/shared/static-stg/extra.bin"          # symlink 目标里的在役数据
+ln -s "$S/ws/shared" "$S/ws/ws-6"
+start_api "$S/stub.json" "$S/tree_failure.json"
+O=$(bash "$TOOL" --apply 2>&1); rc=$?
+chk "退出码 0（拒绝是跳过不是失败）"        '[ "$rc" = 0 ]'
+chk "输出 ws-6 shared 守卫拒绝行"           'has "ws-6" && has "shared 红线守卫"'
+chk "shared 实体数据未动"                    'ex "shared/static-stg/blob.bin" && ex "shared/static-stg/extra.bin" && ex "shared/.backend-fs"'
+chk "ws-6 symlink 本体保留（未整目录误删）"  '[ -L "$S/ws/ws-6" ]'
+stop_api
+
+echo; echo "【场景 I】shared 红线守卫②：清单项 symlink→shared（字符串干净实体在 shared）→ do_rm 层拦截"
+seed; rm -rf "$S/ws/$R0"; alive_clone_fix "$S/ws/$R0"
+mk "$S/ws/$R0/nearby/web/src/app.tsx"
+mkdir -p "$S/ws/shared/nm-real"
+big "$S/ws/shared/nm-real/blob.js" 2048
+ln -s "$S/ws/shared/nm-real" "$S/ws/$R0/node_modules"
+find "$S/ws" -type f -exec touch -t "$(date -v-2H +%Y%m%d%H%M)" {} + 2>/dev/null
+touch -t "$(date -v-7H +%Y%m%d%H%M)" "$S/ws/ws-0/.noda-locks-1856"
+start_api "$S/stub.json" "$S/tree_failure.json"
+O=$(bash "$TOOL" --apply 2>&1); rc=$?
+chk "退出码 0"                              '[ "$rc" = 0 ]'
+chk "输出守卫拦截行（拒绝删除 node_modules）" 'has "shared 红线守卫拦截" && has "node_modules"'
+chk "shared 内实体数据未动"                   'ex "shared/nm-real/blob.js"'
+chk "node_modules symlink 保留"               '[ -L "$S/ws/$R0/node_modules" ]'
+chk "tmp_pack 照常回收（守卫不拦干净路径）"     'gone "$R0/.git/objects/pack/tmp_pack_stale1"'
+chk "释放量只计放行项（被拒 node_modules 不计入）" 'has "释放约 1MB"'
 stop_api
 
 echo; echo "【场景 G】用法"

@@ -15,9 +15,11 @@
 #     .noda-* 台账（ws 根）/@tmp 红线不碰；
 #   - 2026-12-16 builds API 惰性桩回归修复（tree= 字段查询 + 塌缩防线）。
 #
-# 与 disk-guard 调用方式的差异（本脚本的两点增值）：
+# 与 disk-guard 调用方式的差异（本脚本的三点增值）：
 #   1. 默认 dry-run（disk-guard 生产路径默认实跑）；--apply 才动手
 #   2. 前后 df 对比 + 释放量汇总 + fail-closed 显式退出码
+#   3. shared/ 红线启动断言（ws 根命中 shared/ 即退出码 2 拒跑；库段另有
+#      per-ws/per-target 双层守卫，见 disk-guard.sh shared_guard_ok）
 #
 # 用法：
 #   jenkins-ws-deep-clean.sh              # dry-run（默认）：只评估并打印将删清单
@@ -56,6 +58,14 @@ awk '/^main\(\)$/{exit} {print}' "$GUARD" > "$LIB"
 # $1=--dry-run 解析——source 时 positional 参数是本脚本的参数）
 DRY_RUN=""
 [ -z "$APPLY" ] && DRY_RUN="1"
+
+# shared/ 红线启动断言（#29 红线，2026-12-16）：ws 根字符串与物理解析均不得
+# 命中 shared/（STG_STATIC_ROOT 在役）。库段的 per-ws 守卫（shared_guard_ok/
+# do_rm_checked）是第二层；这里是入口层——配置错的 ws 根直接拒跑。
+if ! shared_guard_ok "$JENKINS_WS_ROOT"; then
+    log "⛔ shared 红线守卫：ws 根 ${JENKINS_WS_ROOT} 解析命中 shared/，拒绝执行"
+    exit 2
+fi
 
 MODE="APPLY（实跑）"
 [ -n "$DRY_RUN" ] && MODE="DRY-RUN（默认，不动手）"
