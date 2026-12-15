@@ -5209,9 +5209,7 @@ pipeline_host_disk_gate()   # $1=产品 $2=层（缺省取 LAYER，再缺省 all
 {
     local product="$1" layer="${2:-${LAYER:-all}}" need avail
     if [ "$product" = "nearby" ] && [ "$layer" != "api" ]; then
-        # 2026-12-15 #625 临时覆盖：40→35（用户拍板硬跑；当前守卫口径 36G= #1788
-        # 成功判例起步值，swap 5.6G 无法不重启回收）。本班发版后立即回滚此默认值。
-        need="${HOST_DISK_MIN_FREE_GB_STATIC:-35}"
+        need="${HOST_DISK_MIN_FREE_GB_STATIC:-40}"
     else
         need="${HOST_DISK_MIN_FREE_GB_DEFAULT:-12}"
     fi
