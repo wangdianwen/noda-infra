@@ -870,9 +870,36 @@ server {
 
     # A1b 全国形态池行详情 → Go（issue #91 playground + #496/#499 attractions，
     # 同 prod default.conf A1b：桶 404 不落 Go NoRoute 白名单制判例；分类集 =
-    # urltree.go proxyPoolCats，sha12 pass-through 说明见 prod 块注释）
+    # urltree.go proxyPoolCats，sha12 pass-through 说明见 prod 块注释。
+    # noda-apps#679 判例②起：本组三类 miss 面由下方 A1c 镜像收窄块承接，
+    # 本 location 配置维持不变）
     location ~ "^/(?:en/|zh/|zh-TW/)?places/(?:attractions|playground)/(?:[a-z0-9-]*-[0-9a-f]{12}|[0-9a-f]{12})$" {
         proxy_pass http://$preprod_noda_api_upstream;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+
+    # A1c 全国形态详情「静态优先 + Go 兜底」收窄块（noda-apps#679 判例②，
+    # 与 prod default.conf apex 块 A1c 同构镜像：形态、语义①②③、无前缀走
+    # location / 协商、守卫规避双层分组、$request_uri 透传论证——全部见
+    # prod 块 A1c 头注释，不赘述。差异仅：preprod upstream 变量、内联
+    # proxy_set_header + $scheme（本文件不 include proxy-common.conf，同 A1
+    # 系列惯例）、stg snippet 语义（X-Robots-Tag noindex，stg 挂载同 root 映射））
+    location ~ "^/(?:en|zh|zh-TW)/places/(?:(?:tracks|camping|national-parks))/(?:[a-z0-9-]*-[0-9a-f]{12}|[0-9a-f]{12})$" {
+        root /var/noda-static;
+        rewrite ^/(.+)/$ /$1;
+        rewrite ^(/(?:.*/)?[^/.]+)$ $1.html;
+        rewrite ^(.*)$ /sites/nearby$1 break;
+        try_files $uri @nearby_go_tracks;
+        error_page 403 @nearby_go_tracks;
+        add_header Cache-Control $nearby_cache_control;
+        include /etc/nginx/snippets/security-headers.conf;
+        add_header X-Robots-Tag "noindex" always;
+    }
+    location @nearby_go_tracks {
+        proxy_pass http://$preprod_noda_api_upstream$request_uri;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
