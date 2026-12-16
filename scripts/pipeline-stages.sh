@@ -1960,6 +1960,65 @@ pipeline_failure_cleanup()
     log_info "失败日志已保存: deploy-failure-{api,static,nginx}.log"
 }
 
+# _cleanup_ws_err_tolerable - 判断收尾清理的 stderr 是否全为「不存在」类（#42）
+# 语义：全量错误行都命中 "No such file or directory" 才容忍——条目已被并发
+# 回收（disk-guard 竞态）属于这类；混入任何其他错误（Permission denied /
+# Operation not permitted 等）或空报错都不容忍，如实上抛。
+_cleanup_ws_err_tolerable()   # $1=stderr 文件路径 → 0=容忍（不存在类）/ 1=不容忍
+{
+    local f="$1" total enoent
+    [ -s "$f" ] || return 1
+    total=$(grep -c . "$f" 2>/dev/null) || total=0
+    enoent=$(grep -ci "no such file or directory" "$f" 2>/dev/null) || enoent=0
+    [ "${total}" -gt 0 ] && [ "${enoent}" -eq "${total}" ]
+}
+
+# pipeline_cleanup_overflow_workspace - 溢出工作区收尾清空，幂等（#42，#1910 判例）
+# 背景：Jenkins noda-apps 班次收尾清空 ws-N@2 的 find ... -exec rm -rf 与
+# disk-guard 对该目录的并发回收相撞返回 exit 1——Build/Test/门禁/归档全绿
+# 的班次被收尾步打成 FAILURE（#1910）。幂等语义：目标不存在 → log_warn 按
+# 成功；删除中条目消失（ENOENT 类，同上属并发回收竞态）→ 容忍；其余真实
+# 错误 → 仍报错（只容忍「不存在」类）。与 disk-guard 窗口一致性：disk-guard
+# 回收溢出工作区要求「无在途班次 + 无进程引用 + OVERFLOW_WS_GRACE_MIN（默认
+# 15min）无写入」，本函数在其判定通过的瞬间开始竞速，撞上的形态必是目录/
+# 条目消失，即「不存在」类。
+# 用法：pipeline_cleanup_overflow_workspace <workspace路径>
+# 行为红线保持不变：逐项删顶层条目而不删目录本身；符号链接只删链接不跟进。
+pipeline_cleanup_overflow_workspace()   # $1=溢出工作区绝对路径（如 ws-N@2）
+{
+    local ws="${1:-}"
+    if [ -z "$ws" ]; then
+        log_error "溢出工作区清理：未传工作区路径（用法: pipeline_cleanup_overflow_workspace <路径>）"
+        return 1
+    fi
+    if [ ! -d "$ws" ]; then
+        log_warn "溢出工作区清理：${ws} 不存在（已被并发回收，disk-guard 竞态），按成功处理"
+        return 0
+    fi
+    local rc=0 errfile
+    errfile=$(mktemp "${TMPDIR:-/tmp}/noda-ws-clean.XXXXXX")
+    find "$ws" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + 2>"$errfile" || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        log_info "溢出工作区已清空（目录本身保留）: $ws"
+        rm -f "$errfile"
+        return 0
+    fi
+    if [ ! -d "$ws" ]; then
+        log_warn "溢出工作区清理：${ws} 在清理中被并发回收（disk-guard 竞态），按成功处理"
+        rm -f "$errfile"
+        return 0
+    fi
+    if _cleanup_ws_err_tolerable "$errfile"; then
+        log_warn "溢出工作区清理：${ws} 部分条目已被并发回收（ENOENT 竞态），按成功处理"
+        rm -f "$errfile"
+        return 0
+    fi
+    log_error "溢出工作区清理失败（非「不存在」类错误，rc=${rc}）: $ws 原始报错："
+    sed 's/^/    /' "$errfile" >&2
+    rm -f "$errfile"
+    return 1
+}
+
 # ============================================
 # 基础设施服务 Pipeline 函数
 # ============================================
@@ -5199,6 +5258,55 @@ pipeline_release_static_publish_lock()
 {
     release_deploy_lock "static-publish"
     log_info "静态全局锁已释放（审批窗口不再阻塞其他静态发布，Deploy 前重取）"
+}
+
+# daemon_write_probe - Docker daemon 写路径探针（#42，2026-12-16/17 判例）
+# 背景：Docker Desktop 的 containerd meta.db 一度只读拒写——docker info（只读
+# 探活）仍通过，容器 create/rm 全断；班次 Build/Test/门禁/archiveArtifacts 全
+# 走完才死，浪费 ~40min。preflight 的 docker info 只证明「活着」，本探针在昂
+# 贵构建开始前用一次性容器（docker create + docker rm，不启动）证明「可写」。
+# 镜像取本机已有镜像（候选逐个 image inspect，用 DAEMON_PROBE_IMAGES 覆盖候选
+# 列表）；候选全缺失时 fail-open 跳过——门禁自身的故障不该拦住发版（对齐
+# pipeline_host_disk_gate 口径）。create 失败按报错形态分类给出指引并快速失败：
+# 只读/存储锁死 → 「Docker Desktop daemon 只读/需重启」；daemon 不可达 → 检查
+# Docker Desktop；其余 → 疑似临时故障（原始报错全文透传供诊断）。
+# create 成功即写路径已验证；随后 rm 失败仅 log_warn 不阻断（遗留一次性容器由
+# 收尾 container prune 链兜底）。
+daemon_write_probe()
+{
+    local probe_img="" img
+    # shellcheck disable=SC2086  # 候选列表本就按空白分词
+    for img in ${DAEMON_PROBE_IMAGES:-postgres:17.9 justincormack/nsenter1:latest busybox}; do
+        if docker image inspect "$img" >/dev/null 2>&1; then
+            probe_img="$img"
+            break
+        fi
+    done
+    if [ -z "$probe_img" ]; then
+        log_warn "daemon 写路径探针：候选镜像都不在本机（${DAEMON_PROBE_IMAGES:-postgres:17.9 justincormack/nsenter1:latest busybox}），跳过探针（fail-open）；可用 DAEMON_PROBE_IMAGES 指定本机已有镜像"
+        return 0
+    fi
+    local probe_name="daemon-write-probe-${BUILD_NUMBER:-0}-$$"
+    local create_err
+    if ! create_err=$(docker create --name "$probe_name" --label "noda.daemon-probe=1" "$probe_img" 2>&1); then
+        case "$create_err" in
+            *[Rr]ead-only*|*[Rr]eadonly*|*"database is locked"*)
+                log_error "Docker daemon 写路径不可用（只读/存储锁死形态）：Docker Desktop daemon 只读/需重启 Docker Desktop 后重发（#42 判例：meta.db 拒写时容器 create/rm 全断，硬跑只浪费班次）。原始报错: ${create_err}"
+                ;;
+            *"Cannot connect to the Docker daemon"*|*"Is the docker daemon running"*|*"daemon is not running"*)
+                log_error "Docker daemon 不可达（写路径探针 create 失败）：确认 Docker Desktop 在运行后重发。原始报错: ${create_err}"
+                ;;
+            *)
+                log_error "daemon 写路径探针失败（非只读形态，疑似临时故障）：可重发一次，仍失败再人工排查。原始报错: ${create_err}"
+                ;;
+        esac
+        return 1
+    fi
+    if ! docker rm -f "$probe_name" >/dev/null 2>&1; then
+        log_warn "daemon 写路径探针：create 已通过（写路径可用）但 rm 失败；遗留一次性容器 ${probe_name} 由收尾 container prune 兜底"
+    fi
+    log_success "daemon 写路径探针通过（create+rm 验证 ${probe_img}）"
+    return 0
 }
 
 # pipeline_host_disk_gate - 宿主盘余量门禁（noda-infra#32，2026-12-13 #1786 判例）

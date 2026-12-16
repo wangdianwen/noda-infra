@@ -130,6 +130,12 @@ pipeline {
                         # 失败，不把盘写满。放在队列门之后（等锁期间盘面可能变化）、卫生
                         # 步骤之后（上一班留在本槽位的产物已先回收）。
                         pipeline_host_disk_gate "$PRODUCT" "$LAYER"
+                        # daemon 写路径探针（noda-infra#42，2026-12-16/17 判例）：docker
+                        # info（只读探活）通过但 containerd meta.db 只读拒写的形态会烧
+                        # 完整个班次——create+rm 一次性容器先证明 daemon 可写，只读即
+                        # 快速失败（含「Docker Desktop 只读/需重启」指引）。放在资源门禁
+                        # 之前：本机 1s 出结果，不先空等远端 900s 窗口。
+                        daemon_write_probe
                         # 资源门禁：r4s 枯竭（weed GC 贴线/可用内存见底/高负载/上一班
                         # 中继未清场）时等待自愈，超时不跑——省掉注定又慢又险的发版
                         pipeline_resource_gate
@@ -594,12 +600,22 @@ pipeline {
             // 放 cleanup 而非 always：cleanup 晚于 always/failure，不抢在
             // deploy-failure-*.log 归档之前。班次被硬杀时由 disk-guard 的
             // clean_overflow_workspaces 兜底。
+            // #42/#1910 判例：清空步与 disk-guard 对本目录的并发回收相撞返回
+            // exit 1，把全绿班次打成 FAILURE——改走 pipeline_cleanup_overflow_
+            // workspace 幂等清理（目录/条目已被并发回收按成功处理 log_warn 留痕，
+            // 真实删除错误仍报错）。目录已整个不存在时直接跳过：sh 的 cwd 被回收
+            // 后 shell 可能起不来，这里兜住「目录在但已空」的形态；source 带
+            // SKIP_LOAD_SECRETS=1，收尾步不引入 Doppler 依赖。
             sh '''
                 case "${WORKSPACE##*/}" in
                     ws-*@[2-9]*)
-                        echo "🧹 溢出工作区 ${WORKSPACE}（主槽位被占时 Jenkins 分配的一次性目录），清空内容"
-                        # 逐项删顶层条目而不删目录本身；符号链接只删链接不跟进去
-                        find "$WORKSPACE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+                        if [ -d "$WORKSPACE" ]; then
+                            export SKIP_LOAD_SECRETS=1
+                            source scripts/pipeline-stages.sh
+                            pipeline_cleanup_overflow_workspace "$WORKSPACE"
+                        else
+                            echo "🧹 溢出工作区 ${WORKSPACE} 已不存在（已被并发回收），跳过清理"
+                        fi
                         ;;
                 esac
             '''
