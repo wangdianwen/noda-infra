@@ -120,6 +120,42 @@ do_rm()
     fi
 }
 
+# -------- shared/ 红线守卫（issue #29 红线，2026-12-16） --------
+# ~/.jenkins/*/shared/ 是现役 preprod 静态挂载点（STG_STATIC_ROOT），一旦被清
+# stg 后端标记自愈失守（noda-apps #1859-#1861 三连败判例）。规则：任何候选回收
+# 路径含 shared 路径组件即拒绝——字符串层与物理层（symlink 经 pwd -P 解析）
+# 双查，防「目录名干净、实体在 shared」的绕行。
+shared_guard_ok()   # $1=候选路径；0=安全 / 1=命中 shared（拒绝）
+{
+    local p="$1" phys
+    case "$p" in
+        */shared | */shared/*) return 1 ;;
+    esac
+    if [ -d "$p" ]; then
+        phys=$(cd "$p" 2>/dev/null && pwd -P) || return 0
+    elif [ -e "$p" ]; then
+        phys=$(cd "$(dirname "$p")" 2>/dev/null && pwd -P) || return 0
+    else
+        return 0
+    fi
+    case "$phys" in
+        */shared | */shared/*) return 1 ;;
+    esac
+    return 0
+}
+
+do_rm_checked()   # shared 红线守卫版 do_rm：任一路径命中 shared 即整批拒绝
+{                 # 返回 0=放行（含 dry-run 打印）/ 1=拒绝（调用方勿计释放量）
+    local p
+    for p in "$@"; do
+        if ! shared_guard_ok "$p"; then
+            log "  ⛔ shared 红线守卫拦截，拒绝删除: $p"
+            return 1
+        fi
+    done
+    do_rm "$@"
+}
+
 # docker 在跑 build 就绝不动缓存（同 lib/cleanup.sh 的并发保护口径）
 docker_build_running()
 {
@@ -327,7 +363,7 @@ clean_finished_build_products()
                  "$ws"/noda-apps/e2e/coverage; do
             [ -d "$t" ] || continue
             log "  cleanup $n: ${t#$JENKINS_WS_ROOT/}"
-            do_rm "$t"
+            do_rm_checked "$t"
         done
     done
 }
@@ -355,8 +391,9 @@ clean_finished_build_products()
 # 下班次检出二次失败）。
 # 红线（不删）：.git 克隆本体、源码与 public 资产、.noda-* 台账/锁（在 ws 根，
 # 不在检出目录内）、.superpowers、@tmp（r4s 隧道密钥）、shared/（stg 静态根
-# 在役）。SUCCESS 等其他终态不清（ws-3 #1779 SUCCESS 判例：AND 门宁严勿宽，
-# 留给完工清理由 #28 承担）。
+# 在役，显式守卫：ws 级物理解析拒绝 + 全部删除动作走 do_rm_checked 双查，
+# 2026-12-16 #29 红线）。SUCCESS 等其他终态不清（ws-3 #1779 SUCCESS 判例：
+# AND 门宁严勿宽，留给完工清理由 #28 承担）。
 fetch_jenkins_builds_cache()
 {
     # 2026-12-16 判例（取代 12-15 口径——两者同根因，当时误诊为 tree= 塌缩）：
@@ -440,6 +477,12 @@ clean_failed_slot_products()
             *@tmp*|*@2*) continue ;;
         esac
         [[ "$(basename "$ws")" =~ ^ws-[0-9]+$ ]] || continue
+        # shared/ 红线守卫（#29）：ws 目录名合法但实体可能解析进 shared/（symlink
+        # 或异常布局）——在终态门之前物理层拒绝，宁错过勿误删
+        if ! shared_guard_ok "$ws"; then
+            log "  拒绝 $(basename "$ws")（shared 红线守卫：路径解析命中 shared/）"
+            continue
+        fi
         slot="${ws##*/ws-}"; slot="${slot%/}"
         state=$(jenkins_slot_latest_state "$slot")
         case "$state" in
@@ -483,9 +526,10 @@ clean_failed_slot_products()
             && ! git -C "$co" rev-parse --verify -q HEAD >/dev/null 2>&1; then
             sz=$(du -sk "$co" 2>/dev/null | awk '{print $1}')
             log "  深清 $(basename "$ws")（槽位终态 ${state}）: ${co#"$JENKINS_WS_ROOT"/} 整目录（中断克隆：tmp_pack 残留+无有效 HEAD，$(( ${sz:-0} / 1024 ))MB，下班次重克隆）"
-            do_rm "$co"
-            freed_mb=$(( freed_mb + ${sz:-0} / 1024 ))
-            dead_clone=1
+            if do_rm_checked "$co"; then
+                freed_mb=$(( freed_mb + ${sz:-0} / 1024 ))
+                dead_clone=1
+            fi
         fi
         for t in "$ws"/noda-apps/node_modules \
                  "$ws"/noda-apps/.turbo "$ws"/noda-apps/.swc \
@@ -498,18 +542,21 @@ clean_failed_slot_products()
             [ -e "$t" ] || continue
             sz=$(du -sk "$t" 2>/dev/null | awk '{print $1}')
             log "  深清 $(basename "$ws")（槽位终态 ${state}）: ${t#"$JENKINS_WS_ROOT"/}（$(( ${sz:-0} / 1024 ))MB）"
-            do_rm "$t"
-            freed_mb=$(( freed_mb + ${sz:-0} / 1024 ))
+            if do_rm_checked "$t"; then
+                freed_mb=$(( freed_mb + ${sz:-0} / 1024 ))
+            fi
         done
         # git 拉取临时 pack 清扫（2026-12-16 增）：tmp_pack_* 是可再生的拉取
         # 中间态（与 node_modules 同类），.git 红线保的是克隆本体；仅回收
         # 30min 前的陈旧件（活拉取的 mtime 新鲜，会被本槽位的静默门挡在前面）
         if [ -z "$dead_clone" ]; then
+            # shellcheck disable=SC2044  # tmp_pack_<随机> 为 git 生成名不含空白；freed_mb 需同壳累加（launchd 走 sh，无进程替换）
             for pack in $(find "$ws" -maxdepth 6 -type f -name 'tmp_pack_*' -mmin +30 2>/dev/null); do
                 sz=$(du -sk "$pack" 2>/dev/null | awk '{print $1}')
                 log "  深清 $(basename "$ws")（槽位终态 ${state}）: ${pack#"$JENKINS_WS_ROOT"/}（$(( ${sz:-0} / 1024 ))MB，git 中断拉取残留）"
-                do_rm "$pack"
-                freed_mb=$(( freed_mb + ${sz:-0} / 1024 ))
+                if do_rm_checked "$pack"; then
+                    freed_mb=$(( freed_mb + ${sz:-0} / 1024 ))
+                fi
             done
         fi
         if [ "$freed_mb" -gt 0 ]; then
@@ -587,7 +634,7 @@ clean_overflow_workspaces()
             continue
         fi
         log "  回收溢出工作区 ${n}（所在槽位 ws-${slot} 无在途班次）"
-        do_rm "$ws"
+        do_rm_checked "$ws"
     done
     rm -f "$_ovf_marker"
     return 0
@@ -758,7 +805,7 @@ wipe_idle_clones()
         fi
         before=$(du -sm "$clone" 2>/dev/null | awk '{print $1}')
         log "  配额回收闲置克隆 ${clone#"$JENKINS_HOME_DIR"/}（约 ${before:-?}M，下次构建自动重检出）"
-        do_rm "$clone"
+        do_rm_checked "$clone"
         freed=$((freed + ${before:-0}))
     done
     rm -f "$marker"
