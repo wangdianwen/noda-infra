@@ -76,6 +76,8 @@ case "\$1" in
             esac
         done
         if [ "\${TEST_CREATE_FAIL:-0}" = "1" ]; then echo "fake: create 失败" >&2; exit 1; fi
+        # #42：TEST_CREATE_STDERR 携带自定义失败报错（探针失败形态分类用例）
+        if [ -n "\${TEST_CREATE_STDERR:-}" ]; then printf '%s\n' "\${TEST_CREATE_STDERR}" >&2; exit 1; fi
         printf 'create\t%s\t%s\n' "\$local_name" "\$tag" >> "\$LOG"
         printf '%s\t%s\n' "\$local_name" "$(date '+%Y-%m-%d %H:%M:%S %z')" >> "${CONTAINERS_FIXTURE}"
         exit 0 ;;
@@ -190,6 +192,14 @@ need "buildx_load_verified 入口清理陈旧 pin（_img_pin_stale_clean）" "gr
 need "pipeline_cleanup 收尾移除本班 pin（img_pin_cleanup）" "grep -q 'img_pin_cleanup' $PS"
 need "pin 容器带独立标签 noda.img-pin=1" "grep -q 'noda.img-pin=1' $PS"
 need "cleanup_stopped_containers 的 container prune 排除 pin 标签（共存性 #41）" "grep -q 'label!=noda.img-pin=1' $CLEANUP_SH"
+
+# #42 needle：daemon 写探针 + 溢出工作区清理幂等（定义与接线静态守卫）
+JENKINSFILE_APPS="$PROJECT_ROOT/jenkins/Jenkinsfile.apps"
+need "daemon_write_probe 函数已定义" "grep -q '^daemon_write_probe()' $PS"
+need "pipeline_cleanup_overflow_workspace 函数已定义" "grep -q '^pipeline_cleanup_overflow_workspace()' $PS"
+need "探针在 Build 前接线（Jenkinsfile.apps disk 门禁之后调用）" "grep -A6 'pipeline_host_disk_gate' $JENKINSFILE_APPS | grep -q 'daemon_write_probe'"
+need "收尾清理步改走幂等函数（Jenkinsfile.apps 调 pipeline_cleanup_overflow_workspace）" "grep -q 'pipeline_cleanup_overflow_workspace' $JENKINSFILE_APPS"
+need "收尾清理步旧的内联 find rm 已移除（防回归 #1910 原形态）" "! grep -q 'maxdepth 1 -exec rm -rf' $JENKINSFILE_APPS"
 
 # -------------------------------------------
 # Case A: inspect 成功 → 为该 tag 创建恰好一个停泊容器
@@ -318,6 +328,193 @@ run_case '
     echo survived
 ' > "${TMP}/out.txt"
 expect_eq "set -euo pipefail 下全链不炸" "survived" "$(cat "${TMP}/out.txt")"
+
+# ===========================================
+# issue #42：daemon 写路径探针 + 溢出工作区清理幂等
+# ===========================================
+# 事故判例（2026-12-16/17，wangdianwen/noda-infra#42）：Docker Desktop 的
+# containerd meta.db 一度只读拒写，docker info（只读探活）仍通过而容器
+# create/rm 全断；班次 Build/Test/门禁/archiveArtifacts 全走完才死，浪费
+# ~40min。修复①：daemon_write_probe 在昂贵构建前用一次性容器（create+rm）
+# 验证 daemon 写路径，只读形态快速失败并给出「Docker Desktop daemon 只读/
+# 需重启」指引；候选镜像全缺失时 fail-open（门禁自身故障不拦发版，对齐
+# pipeline_host_disk_gate 口径）。
+# 修复②：Jenkins noda-apps #1910 判例——收尾「清空 ws-0@2」的
+# find ... -exec rm -rf 与 disk-guard 对该目录的并发回收相撞返回 exit 1，
+# 已全绿的班次被收尾步打成 FAILURE。修复：pipeline_cleanup_overflow_workspace
+# 幂等化——目标不存在 → log_warn 按成功；删除中条目消失（ENOENT 类）→
+# 容忍；其余真实错误 → 仍报错。
+# -------------------------------------------
+
+echo "=== issue #42 daemon 写探针 ==="
+
+# -------------------------------------------
+# Case 42-P1: 探针成功 → 恰好一对 create+rm，rc=0
+# -------------------------------------------
+echo "[Case 42-P1] 探针成功（create+rm 一次性容器）"
+reset_case
+printf 'busybox\n' >> "${INSPECT_OK}"
+run_case '
+    export BUILD_NUMBER=42
+    if daemon_write_probe; then echo "rc=0"; else echo "rc=$?"; fi
+' > "${TMP}/out.txt"
+expect_eq "探针成功 rc=0" "rc=0" "$(cat "${TMP}/out.txt" | tail -1)"
+expect_eq "恰好一次 create（探针容器）" 1 "$(grep -c $'^create\tdaemon-write-probe-42-' "${ACTIONS_LOG}")"
+expect_eq "恰好一次 rm（探针容器不留尸）" 1 "$(grep -c $'^rm\tdaemon-write-probe-42-' "${ACTIONS_LOG}")"
+expect_eq "探针容器钉的是候选镜像 busybox" "busybox" "$(awk -F'\t' '$1=="create"{print $3}' "${ACTIONS_LOG}")"
+if [ "$(awk -F'\t' '$1=="create"{print $2}' "${ACTIONS_LOG}")" = "$(awk -F'\t' '$1=="rm"{print $2}' "${ACTIONS_LOG}")" ]; then
+    pass "create 与 rm 是同一个探针容器"
+else
+    fail "create 与 rm 是同一个探针容器"
+fi
+
+# -------------------------------------------
+# Case 42-P2: create 失败（只读形态）→ 快速失败 + 只读指引
+# -------------------------------------------
+echo "[Case 42-P2] create 只读形态 → 快速失败 + Docker Desktop 重启指引"
+reset_case
+printf 'busybox\n' >> "${INSPECT_OK}"
+run_case '
+    export TEST_CREATE_STDERR="Error response from daemon: mkdir /var/lib/docker/overlay2: read-only file system"
+    if daemon_write_probe; then echo UNEXPECTED-SUCCESS; else echo "EXPECTED-FAIL rc=$?"; fi
+' > "${TMP}/out.txt"
+if grep -q "EXPECTED-FAIL" "${TMP}/out.txt" && ! grep -q "UNEXPECTED-SUCCESS" "${TMP}/out.txt"; then
+    pass "只读形态快速失败（rc=1）"
+else
+    fail "只读形态快速失败（rc=1）" "out=[$(cat "${TMP}/out.txt")]"
+fi
+expect_stderr_has "报错含 Docker Desktop daemon 只读指引" "Docker Desktop daemon 只读"
+expect_stderr_has "报错含重启指引" "重启"
+expect_stderr_has "create 原始报错透传（诊断输出）" "read-only file system"
+
+# -------------------------------------------
+# Case 42-P2b: create 失败（daemon 不可达形态）→ 区分文案
+# -------------------------------------------
+echo "[Case 42-P2b] create daemon 不可达形态 → 区分指引"
+reset_case
+printf 'busybox\n' >> "${INSPECT_OK}"
+run_case '
+    export TEST_CREATE_STDERR="Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?"
+    if daemon_write_probe; then echo UNEXPECTED-SUCCESS; else echo EXPECTED-FAIL; fi
+' > "${TMP}/out.txt"
+if grep -q "EXPECTED-FAIL" "${TMP}/out.txt" && ! grep -q "UNEXPECTED-SUCCESS" "${TMP}/out.txt"; then
+    pass "不可达形态同样快速失败"
+else
+    fail "不可达形态同样快速失败" "out=[$(cat "${TMP}/out.txt")]"
+fi
+expect_stderr_has "不可达形态给出专属指引（与只读形态区分）" "Docker daemon 不可达"
+
+# -------------------------------------------
+# Case 42-P2c: create 失败（非只读形态）→ 临时故障文案 + 原始报错透传
+# -------------------------------------------
+echo "[Case 42-P2c] create 非只读形态 → 临时故障指引 + 原始报错"
+reset_case
+printf 'busybox\n' >> "${INSPECT_OK}"
+run_case '
+    export TEST_CREATE_STDERR="fake: create 失败"
+    if daemon_write_probe; then echo UNEXPECTED-SUCCESS; else echo EXPECTED-FAIL; fi
+' > "${TMP}/out.txt"
+if grep -q "EXPECTED-FAIL" "${TMP}/out.txt" && ! grep -q "UNEXPECTED-SUCCESS" "${TMP}/out.txt"; then
+    pass "非只读形态仍快速失败（写路径未验证不硬跑）"
+else
+    fail "非只读形态仍快速失败（写路径未验证不硬跑）" "out=[$(cat "${TMP}/out.txt")]"
+fi
+expect_stderr_has "非只读形态标注疑似临时故障" "临时故障"
+expect_stderr_has "原始报错透传" "fake: create 失败"
+
+# -------------------------------------------
+# Case 42-P3: 候选镜像全不在本机 → fail-open 跳过（门禁自身故障不拦发版）
+# -------------------------------------------
+echo "[Case 42-P3] 候选镜像全缺失 → fail-open 跳过"
+reset_case
+run_case '
+    daemon_write_probe
+    echo "rc=$?"
+' > "${TMP}/out.txt"
+expect_eq "fail-open rc=0（不拦班次）" "rc=0" "$(cat "${TMP}/out.txt" | tail -1)"
+expect_eq "零 create（无镜像不探）" 0 "$(grep -c '^create' "${ACTIONS_LOG}")"
+
+echo "=== issue #42 溢出工作区清理幂等 ==="
+
+WS42="$TMP/ws-42@2"    # 清理用例共用的工作区路径基座
+
+# mk_ws42 DIR - 造一个溢出工作区样态：文件 + 子目录 + 子目录内文件 + 符号链接
+mk_ws42()
+{
+    local ws="$1"
+    mkdir -p "$ws/sub"
+    printf 'f' > "$ws/file.txt"
+    printf 'f' > "$ws/sub/inner.txt"
+    ln -s "$ws/file.txt" "$ws/link-to-file"
+}
+
+# -------------------------------------------
+# Case 42-C1: 目标目录已被并发回收（不存在）→ log_warn 按成功处理
+# -------------------------------------------
+echo "[Case 42-C1] 目录不存在（disk-guard 并发回收竞态）→ 容忍"
+run_case '
+    if pipeline_cleanup_overflow_workspace "'"${WS42}"'-gone"; then echo "rc=0"; else echo "rc=$?"; fi
+' > "${TMP}/out.txt"
+expect_eq "目录不存在按成功（rc=0，不把已绿班次打成 FAILURE）" "rc=0" "$(cat "${TMP}/out.txt" | tail -1)"
+if grep -q "并发回收" "${TMP}/out.txt"; then
+    pass "log_warn 留痕（含并发回收说明）"
+else
+    fail "log_warn 留痕（含并发回收说明）" "out=[$(cat "${TMP}/out.txt")]"
+fi
+
+# -------------------------------------------
+# Case 42-C2: 正常清空内容——目录本身保留、条目清空、符号链接只删链接
+# -------------------------------------------
+echo "[Case 42-C2] 正常清空（目录保留/内容清空/链接不跟进）"
+rm -rf "${WS42}-normal"; mk_ws42 "${WS42}-normal"
+run_case '
+    if pipeline_cleanup_overflow_workspace "'"${WS42}"'-normal"; then echo "rc=0"; else echo "rc=$?"; fi
+' > "${TMP}/out.txt"
+expect_eq "正常清空 rc=0" "rc=0" "$(cat "${TMP}/out.txt" | tail -1)"
+if [ -d "${WS42}-normal" ]; then
+    pass "目录本身保留（红线：Jenkins 槽位登记不删目录）"
+else
+    fail "目录本身保留（红线：Jenkins 槽位登记不删目录）"
+fi
+expect_eq "内容全部清空" "" "$(ls -A "${WS42}-normal" 2>/dev/null)"
+
+# -------------------------------------------
+# Case 42-C3: ENOENT 竞态分类器——全 ENOENT 容忍 / 混入真实错误不容忍
+# -------------------------------------------
+echo "[Case 42-C3] ENOENT 竞态分类（_cleanup_ws_err_tolerable）"
+printf 'find: /x/ws-0@2: No such file or directory\nrm: /x/ws-0@2/a: No such file or directory\n' > "${TMP}/err-enoent.txt"
+printf 'find: /x/ws-0@2: No such file or directory\nrm: /x/ws-0@2/b: Operation not permitted\n' > "${TMP}/err-mixed.txt"
+run_case '
+    if _cleanup_ws_err_tolerable "'"${TMP}"'/err-enoent.txt"; then echo "enoent=TOL"; else echo "enoent=NOTOL"; fi
+    if _cleanup_ws_err_tolerable "'"${TMP}"'/err-mixed.txt"; then echo "mixed=TOL"; else echo "mixed=NOTOL"; fi
+    : > "'"${TMP}"'/err-empty.txt"
+    if _cleanup_ws_err_tolerable "'"${TMP}"'/err-empty.txt"; then echo "empty=TOL"; else echo "empty=NOTOL"; fi
+' > "${TMP}/out.txt"
+expect_eq "纯 ENOENT（条目已被并发回收）容忍" "enoent=TOL" "$(grep -o 'enoent=[A-Z]*' "${TMP}/out.txt")"
+expect_eq "混入真实错误不容忍" "mixed=NOTOL" "$(grep -o 'mixed=[A-Z]*' "${TMP}/out.txt")"
+expect_eq "空报错不容忍（未知失败如实上抛）" "empty=NOTOL" "$(grep -o 'empty=[A-Z]*' "${TMP}/out.txt")"
+
+# -------------------------------------------
+# Case 42-C4: 真实错误（条目不可删）→ 仍报错（只容忍「不存在」类）
+# -------------------------------------------
+echo "[Case 42-C4] 真实错误（Operation not permitted）→ 仍报错"
+rm -rf "${WS42}-realerr"; mk_ws42 "${WS42}-realerr"
+chflags uchg "${WS42}-realerr/sub/inner.txt"   # macOS immutable：确定性不可删条目
+run_case '
+    if pipeline_cleanup_overflow_workspace "'"${WS42}"'-realerr"; then echo UNEXPECTED-SUCCESS; else echo "EXPECTED-FAIL rc=$?"; fi
+' > "${TMP}/out.txt"
+if grep -q "EXPECTED-FAIL" "${TMP}/out.txt" && ! grep -q "UNEXPECTED-SUCCESS" "${TMP}/out.txt"; then
+    pass "真实错误仍报错（rc=1，不用成功语义吞掉）"
+else
+    fail "真实错误仍报错（rc=1，不用成功语义吞掉）" "out=[$(cat "${TMP}/out.txt")]"
+fi
+expect_stderr_has "失败报错含原始 rm 报错（诊断输出）" "Operation not permitted"
+if [ -f "${WS42}-realerr/sub/inner.txt" ]; then
+    pass "不可删条目仍在（如实反映清理未完成）"
+else
+    fail "不可删条目仍在（如实反映清理未完成）"
+fi
+chflags nouchg "${WS42}-realerr/sub/inner.txt" 2>/dev/null; rm -rf "${WS42}-realerr"
 
 echo "=== 结果: ${PASS} passed, ${FAIL} failed ==="
 if [ "${FAIL}" -gt 0 ]; then
