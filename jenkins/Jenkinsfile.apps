@@ -125,7 +125,7 @@ pipeline {
                         source scripts/lib/log.sh
                         source scripts/pipeline-stages.sh
                         export SSH_KEY_FILE
-                        pipeline_queue_gate "$PRODUCT"
+                        pipeline_queue_gate "$PRODUCT" "$LAYER" "$LAYER"
                         # 宿主盘余量门禁（noda-infra#32）：余量容纳不了本次构建峰值就直接
                         # 失败，不把盘写满。放在队列门之后（等锁期间盘面可能变化）、卫生
                         # 步骤之后（上一班留在本槽位的产物已先回收）。
@@ -369,7 +369,7 @@ pipeline {
                         source scripts/lib/log.sh
                         source scripts/pipeline-stages.sh
                         export SSH_KEY_FILE
-                        pipeline_release_build_lock "$PRODUCT"
+                        pipeline_release_build_lock "$PRODUCT" "$LAYER"
                         # 静态流在 Pre-prod 桶阶段已取 static-publish——审批前释放，
                         # 否则审批窗口（最长 6h）占死全局静态锁，且与同产品 api 班
                         # 构成 ABBA 死锁（#751/#752 实证）；Deploy Prod 经发布包装
@@ -427,7 +427,7 @@ pipeline {
                                 source scripts/lib/log.sh
                                 source scripts/pipeline-stages.sh
                                 export SSH_KEY_FILE
-                                pipeline_queue_gate "$PRODUCT"
+                                pipeline_queue_gate "$PRODUCT" "$LAYER"
                             '''
                         }
                         withCredentials([
@@ -457,7 +457,7 @@ pipeline {
                                 source scripts/lib/log.sh
                                 source scripts/pipeline-stages.sh
                                 export SSH_KEY_FILE
-                                pipeline_release_build_lock "$PRODUCT"
+                                pipeline_release_build_lock "$PRODUCT" "$LAYER"
                                 if [ "${LAYER}" != "api" ]; then
                                     pipeline_release_static_publish_lock
                                 fi
@@ -509,7 +509,7 @@ pipeline {
                         export GIT_SSH_COMMAND="ssh -i ${NODA_APPS_GIT_KEY} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
                         # 审批窗口已释放队列锁——部署前重新获取（与其他构建的部署串行；
                         # 本构建已持锁时幂等跳过）
-                        pipeline_queue_gate "$PRODUCT"
+                        pipeline_queue_gate "$PRODUCT" "$LAYER"
                         # 资源门禁复检：审批窗口最长 6h，Build 时的健康资源到批准时可能
                         # 已被其他负载（百度上传/周清窗口/多班并发）耗尽——部署重活前再看一眼
                         pipeline_resource_gate

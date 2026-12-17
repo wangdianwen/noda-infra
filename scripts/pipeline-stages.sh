@@ -5208,42 +5208,78 @@ pipeline_release_lock()
 # 只释放本构建持有的锁；部署函数内所有 return 路径由包装统一 release。
 NODA_LOCK_REGISTRY="${NODA_LOCK_REGISTRY:-${WORKSPACE:-/tmp}/.noda-locks-${BUILD_NUMBER:-$$}}"
 
-# pipeline_queue_gate - 同服务队列门禁（Jenkinsfile 首阶段调用，2026-09-13）
-# 语义：同一服务的多条 Pipeline 不允许同时构建——后触发者在门禁处等待
+# _gate_lock_name - 队列门禁锁名（2026-12-17 按层拆分）
+# 背景：build-<product> 单锁被 static/api 两层共用——static 班整程 20-30min
+# 持锁，api 班 900s 等锁窗口数学上必死（当日 nearby 3 班锁超时全部落在 static
+# 构建窗口实证）。拆分后 api/static 各持 build-<product>-<layer>；真实变更点
+# 本就由下游资源锁序列化（static: static-publish→publish-<product>；api:
+# apps-preprod/apps-prod；deploy_prod 内 apps-prod→static-publish 嵌套取锁
+# 顺序全局一致），门禁锁只管「同产品同层不叠班」，拆分不引入新锁环。
+# LAYER=all 与不传层（infra 管线 SERVICE 班）保留产品级 build-<product> 旧名
+# ——5 产品 LAYER=all 班与 infra 班行为零变化。
+# 参数:
+#   $1: svc - 产品/服务标识
+#   $2: layer - api / static / all（缺省 all=产品级锁，向后兼容）
+# 输出: 锁名（stdout）；未知层级 log_error + return 1
+_gate_lock_name()
+{
+    local svc="$1" layer="${2:-all}"
+    case "$layer" in
+        api)    printf 'build-%s-api' "$svc" ;;
+        static) printf 'build-%s-static' "$svc" ;;
+        all|"") printf 'build-%s' "$svc" ;;
+        *)
+            log_error "队列门禁未知层级: ${layer}（合法: api/static/all）"
+            return 1
+            ;;
+    esac
+}
+
+# pipeline_queue_gate - 同产品同层队列门禁（Jenkinsfile 首阶段调用，2026-09-13；
+# 2026-12-17 锁名按层拆分，见 _gate_lock_name）
+# 语义：同一产品同一层的多条 Pipeline 不允许同时构建——后触发者在门禁处等待
 # （不做 checkout/测试/传输等任何实际工作），先到者完成后自动接棒；
 # 等待超过 GATE_WAIT_SECONDS（默认 900s）则明确失败并释放 executor。
 # 锁登记 NODA_LOCK_REGISTRY，post always 兜底释放；normal 模式在 Human
-# Approval 前主动释放（避免审批挂起阻塞同服务后续发布），Deploy Prod
+# Approval 前主动释放（避免审批挂起阻塞同层后续发布），Deploy Prod
 # /Rebuild 前经本函数重新获取。
 pipeline_queue_gate()
 {
     local svc="$1"
+    local layer="${2:-all}"
     if [ -z "$svc" ]; then
         log_error "队列门禁缺少服务标识"
         return 1
     fi
-    NODA_LOCK_NAME="build-${svc}"
+    local lock_name
+    lock_name=$(_gate_lock_name "$svc" "$layer") || return 1
+    NODA_LOCK_NAME="$lock_name"
     export NODA_LOCK_NAME
     # 幂等：本构建已在 Gate 持有同名锁（registry 登记）则直接通过——
     # Deploy Prod 重取是「审批窗口释放后」的路径，fast/static 无审批路径
     # 锁仍在手，重取会 mkdir 撞自己（mkdir 锁无属主语义，#6 自锁 15min 实证）
-    if [ -f "${NODA_LOCK_REGISTRY:-}" ] && grep -Fxq "build-${svc}" "$NODA_LOCK_REGISTRY" 2>/dev/null; then
-        log_info "队列门禁 [$svc]：本构建已持有锁，跳过重取"
+    if [ -f "${NODA_LOCK_REGISTRY:-}" ] && grep -Fxq "$lock_name" "$NODA_LOCK_REGISTRY" 2>/dev/null; then
+        log_info "队列门禁 [$svc/$layer]：本构建已持有锁，跳过重取"
         return 0
     fi
-    log_info "队列门禁 [$svc]：同服务互斥——如有同服务发布进行中，本构建在此等待（最长 ${GATE_WAIT_SECONDS:-900}s）..."
-    if ! acquire_deploy_lock "${GATE_WAIT_SECONDS:-900}" "build-${svc}"; then
-        log_error "同服务 $svc 的发布等待超时（${GATE_WAIT_SECONDS:-900}s 未获得锁）——本构建终止，请稍后重试"
+    log_info "队列门禁 [$svc/$layer]：同产品同层互斥——同层发布进行中时本构建在此等待（最长 ${GATE_WAIT_SECONDS:-900}s）..."
+    if ! acquire_deploy_lock "${GATE_WAIT_SECONDS:-900}" "$lock_name"; then
+        log_error "同产品同层 $svc/$layer 的发布等待超时（${GATE_WAIT_SECONDS:-900}s 未获得锁）——本构建终止，请稍后重试"
         return 1
     fi
-    log_success "队列门禁通过 [$svc]"
+    log_success "队列门禁通过 [$svc/$layer]"
 }
 
 # pipeline_release_build_lock - 审批前主动释放队列门禁锁（Deploy 前重取）
+# 锁名按层拆分后与 pipeline_queue_gate 同规则计算（$2 缺省 all 向后兼容）
 pipeline_release_build_lock()
 {
-    release_deploy_lock "build-$1"
-    log_info "队列门禁锁已释放（审批窗口不再阻塞同服务后续发布）"
+    local svc="$1"
+    local layer="${2:-all}"
+    local lock_name
+    lock_name=$(_gate_lock_name "$svc" "$layer") || return 1
+    release_deploy_lock "$lock_name"
+    log_info "队列门禁锁已释放 [$lock_name]（审批窗口不再阻塞同产品同层后续发布）"
 }
 
 # pipeline_release_static_publish_lock - 审批前主动释放静态全局锁（Deploy 前重取）
@@ -5463,7 +5499,7 @@ pipeline_check_freshness()
         return 0
     fi
     if [ "$git_sha" != "${head_sha:0:${#git_sha}}" ]; then
-        log_error "新鲜度门禁拦截：本班构建 ${git_sha:0:7}，origin/main 已前移至 ${head_sha:0:7}——继续部署=旧镜像覆盖新版本（回退）。本班放弃部署（线上不受影响），请直接重新触发发版。"
+        log_error "新鲜度门禁拦截：本班构建 ${git_sha:0:7}，origin/main 已前移至 ${head_sha:0:7}——继续部署=旧镜像覆盖新版本（回退）。本班放弃部署（线上不受影响），直接重新触发发版即可拿到新 HEAD（无需其他操作）。"
         return 1
     fi
     log_info "新鲜度核对通过：本班 ${git_sha:0:7} == origin/main HEAD"

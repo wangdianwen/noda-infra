@@ -254,5 +254,127 @@ need "60m 超时保留（Build + Deploy Prod 两处）" "grep -c 'timeout(time: 
 need "审批前释放逻辑未被触碰（2 处调用）" "grep -c 'pipeline_release_build_lock \"\$PRODUCT\"' ${JF} | grep -qx 2"
 need "static-publish 审批前释放未被触碰" "grep -c 'pipeline_release_static_publish_lock' ${JF} | grep -qx 2"
 
+# --------------------------------------------
+# Case 10: 队列门禁锁按层拆分（2026-12-17 判例：build-nearby 单锁双层面，
+# static 班整程 20-30min 持锁、api 班 900s 等锁窗口数学上必死——同日 3 班
+# 锁超时全部落在 static 构建窗口实证）。拆分后 api/static 各持
+# build-<product>-<layer>；LAYER=all 与不传层（infra 管线 SERVICE 班）保留
+# 产品级 build-<product> 旧名——5 产品 LAYER=all 班与 infra 班零变化。
+# 拆锁安全性：真实变更点由下游资源锁序列化（static: static-publish→
+# publish-<product>；api: apps-preprod/apps-prod；deploy_prod 内嵌套取锁
+# 顺序全局一致），门禁锁只管「同产品同层不叠班」
+# --------------------------------------------
+echo "-- Case 10: 队列门禁锁按层拆分"
+need "_gate_lock_name 助手在位（锁名单点计算）" "grep -q '_gate_lock_name' ${PROJECT_ROOT}/scripts/pipeline-stages.sh"
+need "gate 三处调用全部传 LAYER" "grep -c 'pipeline_queue_gate \"\$PRODUCT\" \"\$LAYER\"' ${JF} | grep -qx 3"
+need "release 两处调用全部传 LAYER" "grep -c 'pipeline_release_build_lock \"\$PRODUCT\" \"\$LAYER\"' ${JF} | grep -qx 2"
+
+# 子壳生产姿态跑 gate（pipeline-stages.sh 带 set -euo pipefail；remote_exec
+# stub 回本机 eval 沿用 Case 2-8 模式；stub 必须压过 source 链带回的真定义；
+# SKIP_LOAD_SECRETS=1——pipeline-stages.sh source 时 load_secrets 会真拉 Doppler）
+run_gate() # prod layer wait registry
+{
+    local prod="$1" layer="$2" wait="$3" reg="$4"
+    PROJECT_ROOT="$PROJECT_ROOT" SKIP_LOAD_SECRETS=1 GATE_WAIT_SECONDS="$wait" NODA_LOCK_REGISTRY="$reg" \
+    bash -c '
+        source "$PROJECT_ROOT/scripts/lib/log.sh"
+        source "$PROJECT_ROOT/scripts/lib/remote-ops.sh"
+        source "$PROJECT_ROOT/scripts/pipeline-stages.sh"
+        setup_remote() { R4S_HOST="gate-test-local"; }
+        remote_exec() { ( eval "$1" ); }
+        pipeline_queue_gate '"$prod"' '"$layer"'
+    ' >/dev/null 2>&1
+}
+run_release() # prod layer registry
+{
+    local prod="$1" layer="$2" reg="$3"
+    PROJECT_ROOT="$PROJECT_ROOT" SKIP_LOAD_SECRETS=1 NODA_LOCK_REGISTRY="$reg" \
+    bash -c '
+        source "$PROJECT_ROOT/scripts/lib/log.sh"
+        source "$PROJECT_ROOT/scripts/lib/remote-ops.sh"
+        source "$PROJECT_ROOT/scripts/pipeline-stages.sh"
+        setup_remote() { R4S_HOST="gate-test-local"; }
+        remote_exec() { ( eval "$1" ); }
+        pipeline_release_build_lock '"$prod"' '"$layer"'
+    ' >/dev/null 2>&1
+}
+GATE_PROD="zztest${LOCK_BASE}"   # 不可能与真实班次锁撞名
+GATE_API_LOCK="/tmp/noda-deploy-build-${GATE_PROD}-api.lock"
+GATE_STATIC_LOCK="/tmp/noda-deploy-build-${GATE_PROD}-static.lock"
+GATE_ALL_LOCK="/tmp/noda-deploy-build-${GATE_PROD}.lock"
+
+# 10.1 拆锁核心语义：api 锁被占（owner 无 BUILD_URL 判活不可达→视为活锁），
+# static 班不受阻塞秒过——这是本次改造要买回的东西
+mkdir -p "$GATE_API_LOCK"; echo noda-local > "$GATE_API_LOCK/owner"
+if run_gate "$GATE_PROD" static 2 "${TMPDIR_TEST}/gate-reg-1"; then
+  t_pass "10.1 static 班不被在途 api 锁阻塞（跨层并行）"
+else
+  t_fail "10.1 static 班不被在途 api 锁阻塞（跨层并行）"
+fi
+if [ -d "$GATE_STATIC_LOCK" ]; then
+  t_pass "10.1b static 锁落在 build-<p>-static 名下"
+else
+  t_fail "10.1b static 锁落在 build-<p>-static 名下"
+fi
+
+# 10.2 同层互斥保持：static 锁在手（10.1 所得），第二个 static 班等待超时失败
+if run_gate "$GATE_PROD" static 2 "${TMPDIR_TEST}/gate-reg-2"; then
+  t_fail "10.2 同层第二班应等待超时失败"
+else
+  t_pass "10.2 同层互斥保持（GATE_WAIT_SECONDS 超时）"
+fi
+
+# 10.3 不传层 = 产品级旧锁名（infra SERVICE 班 / LAYER=all 班零变化），
+# 且与已占的 api/static 层锁互不干扰
+if run_gate "$GATE_PROD" "" 2 "${TMPDIR_TEST}/gate-reg-3"; then
+  t_pass "10.3 不传层默认产品级锁 build-<p>"
+else
+  t_fail "10.3 不传层默认产品级锁 build-<p>"
+fi
+if [ -d "$GATE_ALL_LOCK" ]; then
+  t_pass "10.3b 产品级锁路径无 -layer 后缀"
+else
+  t_fail "10.3b 产品级锁路径无 -layer 后缀"
+fi
+
+# 10.4 registry 幂等：同构建同层重取秒过（不撞自己的 mkdir，#6 判例语义）
+GATE_REG_API="${TMPDIR_TEST}/gate-reg-api"
+printf 'build-%s-api\n' "$GATE_PROD" > "$GATE_REG_API"
+if run_gate "$GATE_PROD" api 2 "$GATE_REG_API"; then
+  t_pass "10.4 registry 幂等（同构建重取跨过 mkdir 自撞）"
+else
+  t_fail "10.4 registry 幂等（同构建重取跨过 mkdir 自撞）"
+fi
+
+# 10.5 按层释放：只拆本层锁 + registry 只摘本层条目（产品级条目保留）
+mkdir -p "$GATE_API_LOCK"; echo noda-local > "$GATE_API_LOCK/owner"
+GATE_REG_REL="${TMPDIR_TEST}/gate-reg-rel"
+printf 'build-%s-api\nbuild-%s\n' "$GATE_PROD" "$GATE_PROD" > "$GATE_REG_REL"
+run_release "$GATE_PROD" api "$GATE_REG_REL"
+if [ ! -d "$GATE_API_LOCK" ]; then
+  t_pass "10.5 按层释放拆除 build-<p>-api 锁目录"
+else
+  t_fail "10.5 按层释放拆除 build-<p>-api 锁目录"
+fi
+if ! grep -Fxq "build-${GATE_PROD}-api" "$GATE_REG_REL" && grep -Fxq "build-${GATE_PROD}" "$GATE_REG_REL"; then
+  t_pass "10.5b registry 只摘本层条目（产品级条目保留）"
+else
+  t_fail "10.5b registry 只摘本层条目（产品级条目保留）"
+fi
+
+# 10.6 未知层拒绝（防手滑传错参静默拿错锁）
+if run_gate "$GATE_PROD" banana 2 "${TMPDIR_TEST}/gate-reg-6"; then
+  t_fail "10.6 未知层应拒绝"
+else
+  t_pass "10.6 未知层拒绝"
+fi
+if [ ! -d "/tmp/noda-deploy-build-${GATE_PROD}-banana.lock" ]; then
+  t_pass "10.6b 未知层不产生锁目录"
+else
+  t_fail "10.6b 未知层不产生锁目录"
+fi
+
+rm -rf "$GATE_API_LOCK" "$GATE_STATIC_LOCK" "$GATE_ALL_LOCK" "${TMPDIR_TEST}"/gate-reg-*
+
 echo "== 结果: PASS=${PASS} FAIL=${FAIL} =="
 [ "${FAIL}" -eq 0 ]
