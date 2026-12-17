@@ -496,6 +496,9 @@ buildx_load_verified() {
 
 # _next_public_build_args - NEXT_PUBLIC_* build-args（逐行输出；noda-static 镜像构建共用）
 # 照抄旧单容器清单；static 仅 www 消费其中 GA4_WWW_ID/Keycloak 等，多余变量无副作用
+# 广告两层开关（2026-12-18 业主拍板纯 Google 自动投放，nearby/web
+# src/lib/ads-config.ts）：ENABLED=true 重开 loader（Auto ads 注入通道），
+# MANUAL_SLOTS=false 手动位保持停用（消除与 Auto ads 的重复投放）。
 _next_public_build_args()
 {
     cat <<'ARGS'
@@ -523,6 +526,10 @@ NEXT_PUBLIC_GA4_WWW_ID=G-FPEF7LXD2F
 NEXT_PUBLIC_GA4_NEARBY_ID=G-58CDREDT81
 --build-arg
 NEXT_PUBLIC_NEARBY_SITE_URL=https://noda.co.nz
+--build-arg
+NEXT_PUBLIC_ADSENSE_ENABLED=true
+--build-arg
+NEXT_PUBLIC_ADSENSE_MANUAL_SLOTS=false
 ARGS
 }
 
