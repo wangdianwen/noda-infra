@@ -317,6 +317,21 @@ else
   t_fail "10.1b static 锁落在 build-<p>-static 名下"
 fi
 
+# 10.1c 对称面：static 锁被占时 api 班秒过（验收①的正方向：static 班
+# 20-30min 构建持锁期间，api 班不再 900s 等锁必死）。先摘掉 10.1 预创建
+# 的 api 锁目录——api gate 要拿的是真锁
+rm -rf "$GATE_API_LOCK"
+if run_gate "$GATE_PROD" api 2 "${TMPDIR_TEST}/gate-reg-1c"; then
+  t_pass "10.1c api 班不被在途 static 锁阻塞（跨层并行对称面）"
+else
+  t_fail "10.1c api 班不被在途 static 锁阻塞（跨层并行对称面）"
+fi
+if [ -d "$GATE_API_LOCK" ]; then
+  t_pass "10.1d api 锁落在 build-<p>-api 名下"
+else
+  t_fail "10.1d api 锁落在 build-<p>-api 名下"
+fi
+
 # 10.2 同层互斥保持：static 锁在手（10.1 所得），第二个 static 班等待超时失败
 if run_gate "$GATE_PROD" static 2 "${TMPDIR_TEST}/gate-reg-2"; then
   t_fail "10.2 同层第二班应等待超时失败"
