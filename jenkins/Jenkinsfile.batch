@@ -8,6 +8,8 @@ pipeline {
         disableConcurrentBuilds()
         timestamps()
         timeout(time: 24, unit: 'HOURS')
+        // 2026-12-17 统一保留策略：原 job 无任何轮换策略（无界增长）
+        buildDiscarder(logRotator(daysToKeepStr: '45', numToKeepStr: '100'))
     }
     parameters {
         string(name: 'PRODUCTS', defaultValue: '',

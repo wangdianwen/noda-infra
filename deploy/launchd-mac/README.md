@@ -13,6 +13,7 @@ launchd 的 plist 是普通文件、可版本管理）。r4s 侧仍走 `deploy/c
 | com.noda.gate-weekly | 周日 07:50 | website-gate 周任务合并单件：GA4 周读数+行为习惯段（28d）--tg --save → 全四门 check --tg → git 提交推送（2026-11-11 部署位由 gate-ga4/gate-check 两件合并而来，#30 按在役形态收敛入库） | website-gate/logs/cron.log |
 | com.noda.disk-guard | 每小时 | 磁盘阈值守卫（#29：两级水位告警 <15G 预警 / <8G 告警 + failed 槽位深清）+ r4s 心跳 | ~/Library/Logs/noda-disk-guard.log |
 | com.noda.headroom-liveness | 每 5 分钟 | headroom-proxy 存活看门狗（自愈+TG 告警） | ~/.config/headroom/ |
+| com.noda.hindsight-liveness | 每 5 分钟 | hindsight 容器僵态自查自愈（#42 AC2：非 running/inspect 失败连续 2 次 → TG 告警 + hindsight-recreate.sh rebuild，1h 冷却；容器名可覆盖做金丝雀测试，覆盖名绝不进 rebuild 分支） | ~/Library/Logs/hindsight-liveness.log |
 | com.noda.hindsight-llm-watchdog | 每天 03/09/15/21 | hindsight LLM 配额看门狗（zai 429/402 降级自愈） | hindsight 容器 env 切换 |
 | com.noda.gate-bot-watch | 每天 08:00 | website-gate bot_watch（dc 规则残余监测） | website-gate/logs/bot-watch.log |
 | com.noda.ops-rounds | 每天 03/09/15/23 | noda-social 小红书四轮运营（run_round.py，工作目录 noda-social） | noda-social xhs-ops 账本 |

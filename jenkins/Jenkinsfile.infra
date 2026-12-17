@@ -35,7 +35,9 @@ pipeline {
         skipDefaultCheckout(true)
         // 无 disableConcurrentBuilds——并发安全由 infra-core 锁保证（不同 SERVICE 串行、
         // 跨 Pipeline 并行），4 个 workspace 槽位隔离并发构建
-        buildDiscarder(logRotator(numToKeepStr: '10'))
+        // 2026-12-17 构建记录蒸发判例（1888-1938 整段被 numToKeep=10 无意识轮换删除）：
+        // 45 天或 100 条双阈值；artifact 不设独立窗（-1=随 build 记录一起删）
+        buildDiscarder(logRotator(daysToKeepStr: '45', numToKeepStr: '100'))
         timestamps()
     }
 

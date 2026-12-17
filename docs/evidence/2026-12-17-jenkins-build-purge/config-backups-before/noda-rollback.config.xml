@@ -1,0 +1,93 @@
+<?xml version='1.1' encoding='UTF-8'?>
+<flow-definition plugin="workflow-job@1571.vb_423c255d6d9">
+  <actions>
+    <org.jenkinsci.plugins.pipeline.modeldefinition.actions.DeclarativeJobAction plugin="pipeline-model-definition@2.2277.v00573e73ddf1"/>
+    <org.jenkinsci.plugins.pipeline.modeldefinition.actions.DeclarativeJobPropertyTrackerAction plugin="pipeline-model-definition@2.2277.v00573e73ddf1">
+      <jobProperties>
+        <string>jenkins.model.BuildDiscarderProperty</string>
+      </jobProperties>
+      <triggers/>
+      <parameters>
+        <string>ROLLBACK_DEPTH</string>
+        <string>SCOPE</string>
+        <string>PRODUCT</string>
+      </parameters>
+      <options>
+        <string>skipDefaultCheckout</string>
+      </options>
+    </org.jenkinsci.plugins.pipeline.modeldefinition.actions.DeclarativeJobPropertyTrackerAction>
+  </actions>
+  <description>产品级一键回滚（前端桶快照 / 后端 rollback 锚点镜像，独立入口不经构建）</description>
+  <keepDependencies>false</keepDependencies>
+  <properties>
+    <hudson.model.ParametersDefinitionProperty>
+      <parameterDefinitions>
+        <hudson.model.ChoiceParameterDefinition>
+          <name>PRODUCT</name>
+          <description>选择要回滚的产品（必选其一，与 noda-apps 的产品清单一致）</description>
+          <choices>
+            <string>class</string>
+            <string>www</string>
+            <string>admin</string>
+            <string>liuyao</string>
+            <string>nearby</string>
+            <string>auth</string>
+            <string>comment</string>
+            <string>snagme</string>
+          </choices>
+        </hudson.model.ChoiceParameterDefinition>
+        <hudson.model.ChoiceParameterDefinition>
+          <name>SCOPE</name>
+          <description>选择回滚层级：
+- static: 前端桶回滚（sites/&lt;product&gt;-prev/ 快照 → 主前缀），只影响本产品
+- api: 后端容器回滚（noda-api:rollback 锚点），⚠️ 影响**所有产品**的后端
+- all: 前端桶 + 后端容器一起回滚</description>
+          <choices>
+            <string>static</string>
+            <string>api</string>
+            <string>all</string>
+          </choices>
+        </hudson.model.ChoiceParameterDefinition>
+        <hudson.model.ChoiceParameterDefinition>
+          <name>ROLLBACK_DEPTH</name>
+          <description>回滚深度（static/all 生效）：1=上一次发布（默认），2=上两次。快照层数由发布侧 MAX_STATIC_SNAPSHOTS 决定（当前 2 层）</description>
+          <choices>
+            <string>1</string>
+            <string>2</string>
+          </choices>
+        </hudson.model.ChoiceParameterDefinition>
+      </parameterDefinitions>
+    </hudson.model.ParametersDefinitionProperty>
+    <jenkins.model.BuildDiscarderProperty>
+      <strategy class="hudson.tasks.LogRotator">
+        <daysToKeep>-1</daysToKeep>
+        <numToKeep>10</numToKeep>
+        <artifactDaysToKeep>-1</artifactDaysToKeep>
+        <artifactNumToKeep>-1</artifactNumToKeep>
+        <removeLastBuild>false</removeLastBuild>
+      </strategy>
+    </jenkins.model.BuildDiscarderProperty>
+  </properties>
+  <definition class="org.jenkinsci.plugins.workflow.cps.CpsScmFlowDefinition" plugin="workflow-cps@4285.v8df38f05c3c5">
+    <scm class="hudson.plugins.git.GitSCM" plugin="git@5.10.1">
+      <configVersion>0</configVersion>
+      <userRemoteConfigs>
+        <hudson.plugins.git.UserRemoteConfig>
+          <url>git@github.com:wangdianwen/noda-infra.git</url>
+          <credentialsId>noda-infra-git-credentials</credentialsId>
+        </hudson.plugins.git.UserRemoteConfig>
+      </userRemoteConfigs>
+      <branches>
+        <hudson.plugins.git.BranchSpec>
+          <name>origin/main</name>
+        </hudson.plugins.git.BranchSpec>
+      </branches>
+      <doGenerateSubmoduleConfigurations>false</doGenerateSubmoduleConfigurations>
+      <extensions/>
+    </scm>
+    <scriptPath>jenkins/Jenkinsfile.rollback</scriptPath>
+    <lightweight>false</lightweight>
+  </definition>
+  <triggers/>
+  <disabled>false</disabled>
+</flow-definition>
