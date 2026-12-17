@@ -375,3 +375,297 @@ def test_main_stops_with_exit_2_on_queue_401(api_factory, tmp_path, monkeypatch)
     monkeypatch.setenv("NODA_API_BASE", api.base)
     monkeypatch.setenv("WIKI_FETCH_LOG", str(Path(tmp_path) / "run.log"))
     assert wf.main([]) == 2
+
+
+# ---------- 按主机 UA 模式（issue #711） ----------
+
+# 容器内 headless chromium 的原生串形态（含 HeadlessChrome 字样）
+NATIVE_UA = (
+    "Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "HeadlessChrome/140.0.7339.0 Safari/537.36"
+)
+
+# 8 台既有 browser 源（noda-apps wikisources.go 台账 Admitted=true 的 browser 行）
+EXISTING_BROWSER_HOSTS = [
+    "teara.govt.nz",
+    "nzhistory.govt.nz",
+    "getready.govt.nz",
+    "netsafe.org.nz",
+    "health.govt.nz",
+    "civildefence.govt.nz",
+    "fishandgame.org.nz",
+    "legislation.govt.nz",
+]
+
+
+def ua_for(host: str, mode: str = "replace", **kw: Any) -> str | None:
+    return wf.ua_for_host(
+        host,
+        table=kw.pop("table", wf.HOST_UA_MODES),
+        default_mode=mode,
+        native_ua=NATIVE_UA,
+        **kw,
+    )
+
+
+def test_host_table_lists_only_preset_enabled_rows():
+    """按主机 UA 配置表只落预置启用行（CCC hub + CKAN，#711）。
+
+    CCC hub = native（UA 条件渲染：replace 与 append 都只出壳，2026-12-18 探针
+    实测 30 字；只有纯原生串出全文）。CKAN = append（Imperva 拦 HTTP 但 browser
+    通道可读、无 UA 条件渲染证据，按 AC② 字面形态落）。台账对应行在 noda-apps
+    nearbydata/wikisources.go（UAMode 字段）——跨仓无自动对账，任一侧改动必须
+    同步另一侧并在两侧注释里互相指路。
+    """
+    assert wf.HOST_UA_MODES == {
+        "opendata-christchurchcity.hub.arcgis.com": wf.UA_NATIVE,
+        "catalogue.data.govt.nz": wf.UA_APPEND,
+    }
+
+
+def test_ua_matrix_existing_hosts_keep_replace_bot_ua():
+    """8 台既有 browser 源 + 未登记主机：维持缺省整串声明式 bot UA（零回归面）。"""
+    for host in EXISTING_BROWSER_HOSTS + ["example.org", "www.govt.nz"]:
+        assert ua_for(host) == wf.DEFAULT_UA
+
+
+def test_ua_matrix_ckan_gets_native_plus_suffix():
+    """CKAN（启用行）：原生 UA + noda-wiki/1.0 追加——表行覆盖全局缺省（replace）。"""
+    expected = f"{NATIVE_UA} {wf.TOOL_VERSION}"
+    assert ua_for("catalogue.data.govt.nz", mode="replace") == expected
+    assert ua_for("catalogue.data.govt.nz", mode="append") == expected
+
+
+def test_ua_matrix_ccc_hub_gets_pure_native():
+    """CCC hub（启用行）：纯原生 UA 不覆盖——append 追加串也会触发它的条件渲染。"""
+    assert ua_for("opendata-christchurchcity.hub.arcgis.com") is None
+    assert ua_for("opendata-christchurchcity.hub.arcgis.com", mode="append") is None
+
+
+def test_ua_matrix_native_mode_means_no_override():
+    """native 模式 = 不做任何 UA 覆盖（纯原生串）——UA 条件渲染主机的降级位。"""
+    table = {"opendata-christchurchcity.hub.arcgis.com": wf.UA_NATIVE}
+    assert ua_for("opendata-christchurchcity.hub.arcgis.com", table=table) is None
+    # 未进表主机不受影响
+    assert ua_for("teara.govt.nz", table=table) == wf.DEFAULT_UA
+
+
+def test_ua_matrix_empty_values_fall_back_to_native():
+    """append 后缀置空 / replace 串置空都回退原生 UA（Mac 版既有语义）。"""
+    assert ua_for("catalogue.data.govt.nz", ua_suffix="") is None
+    assert ua_for("teara.govt.nz", ua_string="") is None
+
+
+def test_ua_matrix_unknown_mode_is_a_config_error():
+    with pytest.raises(wf.ConfigError):
+        ua_for("teara.govt.nz", mode="bogus")
+
+
+def test_runconfig_accepts_native_and_rejects_unknown_mode():
+    cfg = wf.RunConfig.from_env({"WIKI_FETCH_TOKEN": "t", "WIKI_FETCH_UA": "native"})
+    assert cfg.ua_mode == wf.UA_NATIVE
+    with pytest.raises(wf.ConfigError):
+        wf.RunConfig.from_env({"WIKI_FETCH_TOKEN": "t", "WIKI_FETCH_UA": "stealth"})
+
+
+# ---------- 渲染等待（issue #711） ----------
+
+
+class FakeRenderPage:
+    """假页面：networkidle 可编排（立即达成 / 延时达成 / 永不），evaluate 按序吐 body 长度。"""
+
+    def __init__(
+        self,
+        lengths: list[int],
+        clock: "FakeClock | None" = None,
+        idle: str = "ok",
+        idle_after_s: float = 0.0,
+        error_after: int | None = None,
+    ):
+        self.lengths = lengths
+        self.clock = clock
+        self.idle = idle
+        self.idle_after_s = idle_after_s
+        self.error_after = error_after
+        self.polls = 0
+        self.idle_calls: list[tuple[str, float]] = []
+
+    def wait_for_load_state(self, state: str, timeout: float) -> None:
+        self.idle_calls.append((state, timeout))
+        if self.idle == "timeout":
+            if self.clock is not None:
+                self.clock.sleep(timeout / 1000)  # 真 playwright：等满 timeout 才抛
+            raise RuntimeError(f"Timeout {timeout}ms exceeded")
+        if self.clock is not None and self.idle_after_s:
+            self.clock.sleep(self.idle_after_s)  # 真 playwright：静默达成前的真实耗时
+
+    def evaluate(self, js: str) -> int:
+        assert js == wf.RENDER_LEN_JS
+        self.polls += 1
+        if self.error_after is not None and self.polls > self.error_after:
+            raise RuntimeError("Execution context was destroyed")
+        return self.lengths[min(self.polls - 1, len(self.lengths) - 1)]
+
+
+def wait_render(page: FakeRenderPage, clock: FakeClock, cap_ms: int = 60_000) -> list[float]:
+    wf.wait_for_render(page, cap_ms=cap_ms, clock=clock.now, sleep=clock.sleep)
+    return clock.sleeps
+
+
+def test_render_wait_asks_networkidle_once_with_cap():
+    clock = FakeClock()
+    page = FakeRenderPage([1000], clock=clock)
+    wait_render(page, clock, cap_ms=15_000)
+    assert page.idle_calls == [("networkidle", 15_000)]
+
+
+def test_render_wait_stops_after_two_stable_polls():
+    """正文在 networkidle 时已齐（静态页）：连续两次无增长即收工，不等封顶。"""
+    clock = FakeClock()
+    page = FakeRenderPage([1000], clock=clock)
+    wait_render(page, clock)
+    assert page.polls == 3  # 首查 + 两次无增长确认
+
+
+def test_render_wait_grows_then_stops():
+    """增长 → 停：停稳后两次确认收工（networkidle 后仍在补漆的长页）。"""
+    clock = FakeClock()
+    page = FakeRenderPage([0, 3000, 8000, 10800], clock=clock)
+    wait_render(page, clock)
+    assert page.polls == 6
+
+
+def test_render_wait_after_late_idle_full_content():
+    """CCC hub 判例形态：内容 API ~10s 才回（networkidle 延时达成），正文取齐即收。"""
+    clock = FakeClock()
+    page = FakeRenderPage([699], clock=clock, idle="late", idle_after_s=10.3)
+    wait_render(page, clock, cap_ms=15_000)
+    assert page.polls == 3
+    assert clock.t == 1000.0 + 10.3 + 3 * 0.5  # idle 耗时 + 三次轮询，未到封顶
+
+
+def test_render_wait_does_not_stop_while_body_still_empty():
+    """0 长度期间不得判稳（SPA boot 从 0 起步）：停稳规则只认正文出现之后。"""
+    clock = FakeClock()
+    page = FakeRenderPage([0], clock=clock)
+    wait_render(page, clock, cap_ms=2000)
+    assert page.polls == 4  # 2000ms 封顶 / 500ms 轮询：全程等待后降级，不提前放弃
+
+
+def test_render_wait_degrades_on_idle_timeout_without_extra_polls():
+    """永不静默的页（长信标）：networkidle 等满封顶 → 到点即降级，不再多轮询。"""
+    clock = FakeClock()
+    page = FakeRenderPage([30], clock=clock, idle="timeout")
+    wait_render(page, clock, cap_ms=2000)
+    assert page.polls == 0
+    assert clock.t == 1000.0 + 2.0
+
+
+def test_render_wait_degrades_silently_on_evaluate_error():
+    """页面导航走 / 会话关闭等异常：静默降级（拿现有形态），不报错。"""
+    clock = FakeClock()
+    page = FakeRenderPage([500], clock=clock, error_after=2)
+    wait_render(page, clock)  # 不抛
+    assert page.polls == 3
+
+
+def test_render_wait_respects_cap():
+    """正文一直增长的长页：到封顶即收工，不无限等。"""
+    clock = FakeClock()
+    page = FakeRenderPage([1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000], clock=clock)
+    wait_render(page, clock, cap_ms=2000)
+    assert page.polls == 4
+
+
+# ---------- 取页路径桩：按主机 UA 切换 + 渲染等待挂接（issue #711） ----------
+
+
+class FakeCdp:
+    def __init__(self, events: list[tuple[str, str]]):
+        self.events = events
+
+    def send(self, method: str, params: dict[str, str]) -> None:
+        assert method == "Network.setUserAgentOverride"
+        self.events.append(("ua", params["userAgent"]))
+
+
+class FakeResp:
+    def __init__(self, status: int):
+        self.status = status
+
+
+class StubPage:
+    """最小 page 桩：记录 goto 时序；正文够长（非挑战页）。"""
+
+    def __init__(self, events: list[tuple[str, str]], status: int = 200):
+        self.events = events
+        self.status = status
+        self.url = "https://stub/final"
+
+    def goto(self, url: str, wait_until: str = "load", timeout: int = 0) -> FakeResp:
+        self.events.append(("goto", url))
+        return FakeResp(self.status)
+
+    def title(self) -> str:
+        return "Bond lodgement"
+
+    def evaluate(self, js: str) -> str:
+        return "源页正文。" * 200  # 远超挑战页阈值
+
+
+def stub_fetcher(events: list[tuple[str, str]], status: int = 200) -> wf.BrowserFetcher:
+    """不走 __enter__（不依赖 playwright）：手工铺内部状态后直接测 fetch 路径。"""
+    fx = wf.BrowserFetcher(profile_dir=Path("/tmp/wiki-fetch-stub"))
+    fx._native_ua = NATIVE_UA
+    fx._cdp = FakeCdp(events)
+    fx._page = StubPage(events, status=status)
+    fx._applied_ua = wf.DEFAULT_UA  # 进场已按全局缺省（replace）铺好
+    return fx
+
+
+def test_fetch_switches_ua_per_host_before_each_navigation(monkeypatch):
+    """teara（缺省 replace）→ CCC hub（表行 native）→ CKAN（表行 append）→ teara：
+    UA 在每次导航前切到位；同模式连续页不重发覆盖。"""
+    monkeypatch.setattr(wf, "wait_for_render", lambda page, **kw: None)
+    events: list[tuple[str, str]] = []
+    fx = stub_fetcher(events)
+    urls = [
+        "https://teara.govt.nz/en/a",
+        "https://opendata-christchurchcity.hub.arcgis.com/content/b",
+        "https://catalogue.data.govt.nz/dataset/c",
+        "https://teara.govt.nz/en/d",
+    ]
+    for url in urls:
+        got = fx.fetch(url)
+        assert got.error == ""
+    assert events == [
+        ("goto", urls[0]),  # replace 已在效：不重发
+        ("ua", NATIVE_UA),  # CCC hub = native：覆盖串撤回原生串
+        ("goto", urls[1]),
+        ("ua", f"{NATIVE_UA} {wf.TOOL_VERSION}"),  # CKAN = append
+        ("goto", urls[2]),
+        ("ua", wf.DEFAULT_UA),  # 回 teara：恢复缺省 bot 串
+        ("goto", urls[3]),
+    ]
+
+
+def test_fetch_runs_render_wait_on_ok_status_only(monkeypatch):
+    """渲染等待只在 2xx/3xx 后跑；4xx/410 直接取现有形态（gone 页等 8s 纯浪费）。"""
+    waited: list[str] = []
+    monkeypatch.setattr(wf, "wait_for_render", lambda page, **kw: waited.append("x"))
+    events: list[tuple[str, str]] = []
+    assert stub_fetcher(events, status=200).fetch("https://teara.govt.nz/en/a").error == ""
+    assert stub_fetcher(events, status=404).fetch("https://teara.govt.nz/en/b").error == "gone"
+    assert stub_fetcher(events, status=503).fetch("https://teara.govt.nz/en/c").error == "error"
+    assert len(waited) == 1
+
+
+def test_fetch_existing_hosts_outcomes_unchanged(monkeypatch):
+    """8 台既有 browser 源回归面：UA 维持缺省 bot 串、正文照常抽出、无 error。"""
+    monkeypatch.setattr(wf, "wait_for_render", lambda page, **kw: None)
+    for host in EXISTING_BROWSER_HOSTS:
+        events: list[tuple[str, str]] = []
+        fx = stub_fetcher(events)
+        got = fx.fetch(f"https://{host}/page")
+        assert got.error == "" and "源页正文" in got.text
+        assert events == [("goto", f"https://{host}/page")]  # UA 未被切换
