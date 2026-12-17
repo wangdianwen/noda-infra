@@ -193,6 +193,19 @@ pipeline {
                         script: 'git -C noda-apps rev-parse --short HEAD',
                         returnStdout: true
                     ).trim()
+                    // Stage View「No Changes」徽标只看 job SCM（noda-infra）的
+                    // changelog——真正部署的内层 noda-apps 变更徽标永远看不见
+                    // （2026-12-17 判例：issue-702/703 泳道全天 13 班全部「No
+                    // Changes」，班次行无从分辨部署内容）。浅克隆取 HEAD 标题
+                    // 即可；描述保持纯文本（列表 widget 对 HTML 转义，同上方）
+                    def innerSubject = sh(
+                        script: 'git -C noda-apps log -1 --format=%s',
+                        returnStdout: true
+                    ).trim()
+                    if (innerSubject.length() > 80) {
+                        innerSubject = innerSubject.substring(0, 80) + '…'
+                    }
+                    currentBuild.description = "noda-apps ${env.GIT_SHA}「${innerSubject}」 · 产品 ${params.PRODUCT} · 层 ${params.LAYER} · 模式 ${params.DEPLOY_MODE}"
                 }
                 withCredentials([sshUserPrivateKey(credentialsId: 'r4s-ssh-key', keyFileVariable: 'SSH_KEY_FILE')]) {
                     sh '''

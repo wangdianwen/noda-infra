@@ -174,25 +174,10 @@ jenkins_api_get()
     fi
 }
 
-# Jenkins noda-apps 有 in-flight 班次（含停在 Human Approval 审批门的等待态）→ 真。
-# #1743 判例（2026-12-10）：审批门等待中的班次无任何进程引用，pgrep 判活失明，
-# 产物被完工班次清理后 Deploy Prod 哨兵缺失 FAILURE。API building=true 覆盖全部
-# 等待态；API 不可达时按「可能有班次」处理（fail-closed——晚清一轮无损，误清
-# 直接打挂发版）。
-jenkins_build_in_flight()
-{
-    local resp
-    # 2026-12-15 弃用 tree= 折叠查询（同 fetch_jenkins_builds_cache：本控制器
-    # tree= 实测会塌缩/丢条目，building:true 被丢 = fail-open，会在审批门停驻的
-    # 班头顶清产物——#1743 判例复发通道，且审批等待班无进程引用、pgrep 兜不住）。
-    # 全量 api/json 可靠；不可达时下方按「可能有班次」fail-closed
-    resp=$(curl -fsS --max-time 5 \
-        "$JENKINS_URL/job/noda-apps/api/json" 2>/dev/null) || {
-        log "  Jenkins API 不可达，保守按有 in-flight 班次处理"
-        return 0
-    }
-    printf '%s' "$resp" | grep -q '"building":true'
-}
+# （2026-12-17 清理：原 jenkins_build_in_flight 全局在途检查已随 23a1bf3 槽位级
+# 重构退化为死代码——活跃路径 fetch_jenkins_builds_cache + in_flight_slots 用的
+# 是 12-16 修复后的字段级 tree= 查询；遗留函数停留在 12-15「全量可靠」误诊口径，
+# 留着只会误导后来人，故删。）
 
 # -------- 安全缓存清单（level 2 起跑） --------
 clean_safe_caches()

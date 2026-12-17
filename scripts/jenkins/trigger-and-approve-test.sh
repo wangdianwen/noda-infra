@@ -40,9 +40,15 @@ need "HTML 抓 id 旧法已移除" "! grep -qE 'grep -oE .\[a-zA-Z0-9\].*submit'
 need "AUTO_APPROVE 默认关(守望人工审批)" "grep -q 'AUTO_APPROVE:-0' $S"
 need "TG 通知挂钩≥3 处" "[ \$(grep -c 'tg-notify.sh' $S) -ge 3 ]"
 # ⑧ 同产品在途防堆班（2026-12-15 盘面战役：五连败重试风暴把溢出槽与审批门堆爆）
+#    2026-12-17 判例修正：旧 needle「必须用全量 api/json、禁 tree=」固化了 12-15
+#    的误诊口径——全量响应是 Run 惰性桩（disk-guard 12-16 判例：仅 _class/number/
+#    url，无 building/parameters），桩态下防堆班检查恒空转（12-17 nearby #1930
+#    在途时 #1931 照常入队、等锁 900s 超时再败，实证从未生效）。字段级 tree=
+#    查询强制实体化 build 对象，是唯一可靠通道
 need "防堆班检查在位" "grep -q '拒绝堆班' $S"
 need "FORCE_TRIGGER 越过开关在位" "grep -q 'FORCE_TRIGGER:-' $S"
-need "防堆班查询用全量 api/json（不用会塌缩的 tree=）" "[ \$(grep -c 'job/\\\$JOB/api/json' \$S) -ge 1 ] && ! grep -qE 'tree=builds.*PRODUCT' \$S"
+need "防堆班查询用字段级 tree=（全量是惰性桩，12-16/12-17 判例）" "grep -q 'tree=builds%5Bnumber,building' $S"
+need "防堆班响应含 building 字段哨兵（桩态不可信，不误拒不漏判）" "grep -q 'sys.exit(3)' $S"
 need "防堆班拒绝时 TG 告警" "grep -q '触发被拒' \$S"
 need "参数合法性预检在位（Choice 校验 500 前置拦截）" "grep -q '参数不在 job 选项列表' \$S"
 need "预检 fail-open（查询失败放行）" "grep -q 'Jenkins 是最终裁判' \$S"
@@ -52,8 +58,11 @@ echo "== 防堆班 in-flight 解析行为（与脚本内 snippet 双向同步）
 PY_DUP='
 import sys, json
 d = json.load(sys.stdin, strict=False)
+bs = d.get("builds", [])
+if not any("building" in b for b in bs):
+    sys.exit(3)  # Run 惰性桩：building/parameters 字段缺失，结果不可信
 hits = []
-for b in d.get("builds", []):
+for b in bs:
     if not b.get("building"):
         continue
     for a in b.get("actions") or []:
@@ -62,9 +71,13 @@ for b in d.get("builds", []):
                 hits.append(str(b["number"]))
 print(",".join(hits[:5]))'
 P_DUP='{"builds":[{"number":1845,"building":true,"actions":[{"parameters":[{"name":"PRODUCT","value":"nearby"}]}]},{"number":1846,"building":true,"actions":[{"parameters":[{"name":"PRODUCT","value":"nearby"}]}]},{"number":1847,"building":false,"actions":[{"parameters":[{"name":"PRODUCT","value":"nearby"}]}]},{"number":1848,"building":true,"actions":[{"parameters":[{"name":"PRODUCT","value":"snagme"}]}]}]}'
+# 惰性桩形态（2026-12-16 disk-guard 判例同款）：全量 api/json 久置/重启后只剩
+# _class/number/url，旧解析对此恒返回空 = 检查静默失效；新解析必须显式拒绝
+P_STUB='{"builds":[{"_class":"org.jenkinsci.plugins.workflow.job.WorkflowRun","number":1930,"url":"http://x/job/noda-apps/1930/"},{"_class":"org.jenkinsci.plugins.workflow.job.WorkflowRun","number":1931,"url":"http://x/job/noda-apps/1931/"}]}'
 need "在途同产品班全部命中（完工班不命中）" "printf '%s' \"\$P_DUP\" | python3 -c \"\$PY_DUP\" nearby 2>/dev/null | grep -qx '1845,1846'"
 need "异产品不命中" "printf '%s' \"\$P_DUP\" | python3 -c \"\$PY_DUP\" snagme 2>/dev/null | grep -qx '1848'"
 need "无在途返回空" "[ -z \"\$(printf '%s' \"\$P_DUP\" | python3 -c \"\$PY_DUP\" nosuch 2>/dev/null)\" ]"
+need "惰性桩响应 exit 3（结果不可信信号，上游 fail-open 放行）" "{ printf '%s' \"\$P_STUB\" | python3 -c \"\$PY_DUP\" nearby >/dev/null 2>&1; [ \$? -eq 3 ]; }"
 # ⑤ macOS bash 3.2 会把紧跟 $VAR 的多字节字符并进变量名（实弹抓过：$MODE）→ unbound）
 if python3 - "$S" << 'PYEOF'
 import re, sys

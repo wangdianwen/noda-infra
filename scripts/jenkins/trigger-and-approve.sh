@@ -96,24 +96,34 @@ if [ -n "$CHOICES" ]; then
   fi
 fi
 
-# 1.5 同产品在途防堆班（2026-12-15 盘面战役）：同产品已有在途班时拒绝重复触发。
-# 门禁排队会把后班甩进溢出槽 ws-N@2（全新基座 ~4G）并叠出多个审批门，重试风暴
-# 时多班并存把 Data 卷压穿静态班 40G 门槛（当日五连败实证）。FORCE_TRIGGER=1
-# 显式越过（脚本化退避重试自行控制节奏时用）。查询用全量 api/json——tree= 在
-# 本控制器实测会塌缩丢条目（同日 disk-guard 判例），防堆班漏判等于没防
+# 1.5 同产品在途防堆班（2026-12-15 盘面战役；2026-12-17 修复查询通道）：
+# 同产品已有在途班时拒绝重复触发。门禁排队会把后班甩进溢出槽 ws-N@2（全新基座
+# ~4G）并叠出多个审批门，重试风暴时多班并存把 Data 卷压穿静态班 40G 门槛（当日
+# 五连败实证）。查询通道判例：原实现用全量 api/json——实为 Run 惰性桩（disk-guard
+# 2026-12-16 判例：仅 _class/number/url，无 building/parameters；12-15 观察到的
+# 「tree= 塌缩」即桩态摆动的误诊），桩态下本检查恒空转——12-17 nearby #1930 在途
+# 时 #1931 照常入队、等锁 900s 超时再败，全天 5 班堆叠，实证检查从未生效。改
+# 字段级 tree= 查询（强制实体化，building/parameters 齐全），响应无 building
+# 字段即 exit 3 弃用（→ INFLIGHT 空 → 放行，fail-open：管线 Queue Gate 是最终
+# 屏障，此处只做友好预检，对齐 1.4 预检口径）。FORCE_TRIGGER=1 显式越过
 if [ -z "${FORCE_TRIGGER:-}" ]; then
-  INFLIGHT=$(curl -s --max-time 10 "${AUTH[@]}" -b "$JAR" "$JENKINS/job/$JOB/api/json" | python3 -c '
+  INFLIGHT=$(curl -s --max-time 10 "${AUTH[@]}" -b "$JAR" \
+    "$JENKINS/job/$JOB/api/json?tree=builds%5Bnumber,building,actions%5Bparameters%5Bname,value%5D%5D%5D" 2>/dev/null |
+    python3 -c '
 import sys, json
 d = json.load(sys.stdin, strict=False)
+bs = d.get("builds", [])
+if not any("building" in b for b in bs):
+    sys.exit(3)  # Run 惰性桩：building/parameters 字段缺失，结果不可信
 hits = []
-for b in d.get("builds", []):
+for b in bs:
     if not b.get("building"):
         continue
     for a in b.get("actions") or []:
         for p in a.get("parameters") or []:
             if p.get("name") == "PRODUCT" and p.get("value") == sys.argv[1]:
                 hits.append(str(b["number"]))
-print(",".join(hits[:5]))' "$PRODUCT" 2>/dev/null || true)
+print(",".join(hits[:5]))' "$PRODUCT" 2>/dev/null) || INFLIGHT=""
   if [ -n "$INFLIGHT" ]; then
     echo "⛔ 同产品 ${PRODUCT} 已有在途班（#${INFLIGHT%%,*} 等），拒绝堆班——等它完工/审批后再触发"
     echo "   （确要叠加请 FORCE_TRIGGER=1 重跑；盲目堆班会叠审批门并挤爆溢出槽）"
