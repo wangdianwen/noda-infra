@@ -135,11 +135,12 @@ class FakeClock:
         self.t += seconds
 
 
-def run(items, api, fetcher, tmp_path, clock=None):
+def run(items, api, fetcher, tmp_path, clock=None, gaps=None):
     log = wf.JsonlLog(Path(tmp_path) / "wiki-fetch.log")
     summary = wf.process_items(
         items, api.client(), fetcher, log,
         clock=(clock or FakeClock()).now, sleep=(clock or FakeClock()).sleep,
+        gaps=gaps,
     )
     return summary, log
 
@@ -270,7 +271,8 @@ def test_ingest_400_logs_failure_and_continues(api_factory, tmp_path):
     assert summary.api_error == 1 and summary.fetched == 1
     assert len(api.posts()) == 2 and fx.calls == [item(1)["url"], item(2)["url"]]
     lines = log.path.read_text(encoding="utf-8").splitlines()
-    assert '"outcome": "api-400"' in lines[0] and "host not admitted" in lines[0]
+    item_rows = [l for l in lines if '"event": "item"' in l]  # #712：首行是 robots-gap
+    assert '"outcome": "api-400"' in item_rows[0] and "host not admitted" in item_rows[0]
 
 
 def test_ingest_504_is_logged_as_timeout_and_not_resent(api_factory, tmp_path):
@@ -290,9 +292,10 @@ def test_log_never_contains_page_text(api_factory, tmp_path):
     raw = (Path(tmp_path) / "wiki-fetch.log").read_text(encoding="utf-8")
     assert SECRET_TEXT not in raw and "MARKER7a1" not in raw
     rows = [json.loads(line) for line in raw.splitlines()]
-    assert [r["event"] for r in rows] == ["item", "summary"]
-    assert set(rows[0]) <= wf.LOG_KEYS
-    assert rows[0]["outcome"] == "published" and rows[0]["url"] == item(1)["url"]
+    assert [r["event"] for r in rows] == ["robots-gap", "item", "summary"]  # #712：主机首条先记间隔
+    assert all(set(r) <= wf.LOG_KEYS for r in rows)
+    item_row = next(r for r in rows if r["event"] == "item")
+    assert item_row["outcome"] == "published" and item_row["url"] == item(1)["url"]
 
 
 def test_log_writer_refuses_unexpected_keys(tmp_path):
@@ -344,6 +347,7 @@ def test_main_runs_a_whole_round(api_factory, tmp_path, monkeypatch):
     monkeypatch.setenv("NODA_API_BASE", api.base)
     monkeypatch.setenv("WIKI_FETCH_LOG", str(Path(tmp_path) / "run.log"))
     monkeypatch.setattr(wf, "BrowserFetcher", lambda *a, **k: FakeFetcher([ok(), ok()]))
+    monkeypatch.setattr(wf, "robots_gaps", lambda: wf.HostGaps())  # #712：单测不真拉 robots
     assert wf.main(["--limit", "2"]) == 0
     assert api.requests[0][1] == "/api/nearby/wiki/fetch-queue?limit=2"
     assert len(api.posts()) == 2
@@ -669,3 +673,257 @@ def test_fetch_existing_hosts_outcomes_unchanged(monkeypatch):
         got = fx.fetch(f"https://{host}/page")
         assert got.error == "" and "源页正文" in got.text
         assert events == [("goto", f"https://{host}/page")]  # UA 未被切换
+
+
+# ---------- robots Crawl-delay 解析（issue #712） ----------
+
+# 真实文件形态（2026-12-18 实拉）：CCC hub 是 * 组 + Crawl-delay: 60 + Sitemap 行；
+# CKAN 是 * 组、Crawl-Delay: 10（大写 D、位于组尾 Disallow 之后）
+CCC_ROBOTS = (
+    "User-agent: *\n"
+    "Crawl-delay: 60\n"
+    "Disallow: /sites/\n"
+    "Sitemap: https://opendata-christchurchcity.hub.arcgis.com/sitemap.xml\n"
+)
+CKAN_ROBOTS = (
+    "User-agent: *\n"
+    "Disallow: /dataset/rate/\n"
+    "Disallow: /api/\n"
+    "Crawl-Delay: 10\n"
+)
+
+
+@pytest.mark.parametrize(
+    "text,want",
+    [
+        ("", None),  # 空文件 = 无声明
+        (CCC_ROBOTS, 60.0),  # CCC hub 真实形态
+        (CKAN_ROBOTS, 10.0),  # CKAN 真实形态（大小写不敏感、组尾也认）
+        ("User-agent: *\nCrawl-delay: 60 # be nice\n", 60.0),  # 行内注释剥掉
+        ("USER-AGENT: *\nCRAWL-DELAY: 30\n", 30.0),  # 字段大小写不敏感
+        ("User-agent: *\nCrawl-delay:\n", None),  # 空值 = 无声明
+        ("User-agent: *\nCrawl-delay: abc\n", None),  # 非数字 = 异常值降级
+        ("User-agent: *\nCrawl-delay: -3\n", None),  # 负数 = 异常值降级
+        ("User-agent: *\nCrawl-delay: 0\n", None),  # 0 = 没有意义的间隔
+        ("User-agent: *\nCrawl-delay: 1.5\n", 1.5),  # 小数按声明认
+        ("# 只有注释\n\n", None),  # 注释与空行不算规则
+        ("User-agent: *\nDisallow: /\n", None),  # 没有 Crawl-delay 行
+        ("garbage line without colon\n", None),  # 非法行跳过，不炸
+    ],
+)
+def test_parse_crawl_delay(text, want):
+    assert wf.parse_crawl_delay(text) == want
+
+
+def test_parse_crawl_delay_named_group_wins_over_star():
+    """具名组（本工具 token）优先于 * 组——robots 标准：匹配的具名组整体适用。"""
+    text = "User-agent: noda-bot\nCrawl-delay: 5\nUser-agent: *\nCrawl-delay: 60\n"
+    assert wf.parse_crawl_delay(text) == 5.0
+
+
+def test_parse_crawl_delay_all_tool_tokens_recognised():
+    """两个身份 token 都认（replace 串 noda-bot / append 后缀 noda-wiki）。"""
+    assert wf.parse_crawl_delay("User-agent: noda-wiki\nCrawl-delay: 7\n") == 7.0
+
+
+def test_parse_crawl_delay_named_group_without_delay_shadows_star():
+    """具名组匹配上但没写 Crawl-delay → None（不偷看 * 组的 60——具名组整体适用）。"""
+    text = "User-agent: noda-bot\nDisallow: /private/\nUser-agent: *\nCrawl-delay: 60\n"
+    assert wf.parse_crawl_delay(text) is None
+
+
+def test_parse_crawl_delay_multi_alias_group_shared():
+    """连续 User-agent 行同组：多别名组共享组规则。"""
+    text = "User-agent: noda-bot\nUser-agent: noda-wiki\nUser-agent: *\nCrawl-delay: 12\n"
+    assert wf.parse_crawl_delay(text) == 12.0
+
+
+def test_parse_crawl_delay_is_group_local():
+    """Crawl-delay 只属于所在组：新组（无声明）开始后前组的值不外溢。"""
+    text = "User-agent: *\nCrawl-delay: 60\nUser-agent: otherbot\nDisallow: /\n"
+    assert wf.parse_crawl_delay(text, tokens=("otherbot",)) is None
+    assert wf.parse_crawl_delay(text, tokens=("otherbot", "noda-bot")) is None
+
+
+# ---------- 逐主机生效间隔矩阵（issue #712 AC①③） ----------
+
+
+def make_gaps(table: dict[str, str | None], base: float = wf.HOST_GAP_SECONDS) -> wf.HostGaps:
+    """假 robots 源：table[host] 缺键/None = robots 取不到（网络/4xx/CF 拦语义）。"""
+    return wf.HostGaps(base_gap=base, fetch=lambda host, timeout: table.get(host))
+
+
+def test_robots_gap_matrix_per_host():
+    """逐主机生效矩阵：生效间隔 = max(HOST_GAP_SECONDS, 声明)；无声明/取不到维持 2s。"""
+    table = {
+        "opendata-christchurchcity.hub.arcgis.com": CCC_ROBOTS,  # 声明 60
+        "catalogue.data.govt.nz": CKAN_ROBOTS,  # 声明 10
+        "teara.govt.nz": "User-agent: *\nDisallow: /\n",  # robots 可读但无声明
+        "netsafe.org.nz": None,  # robots 取不到
+        "small.example": "User-agent: *\nCrawl-delay: 1\n",  # 声明 < 缺省
+    }
+    gaps = make_gaps(table)
+    want = {
+        "opendata-christchurchcity.hub.arcgis.com": 60.0,
+        "catalogue.data.govt.nz": 10.0,
+        "teara.govt.nz": wf.HOST_GAP_SECONDS,
+        "netsafe.org.nz": wf.HOST_GAP_SECONDS,
+        "small.example": wf.HOST_GAP_SECONDS,
+    }
+    for host, gap in want.items():
+        crawl_delay, effective = gaps.resolve(host)
+        assert effective == gap, host
+    # 生效间隔永不低于缺省 2s：robots 只能放宽，不能收紧
+    assert all(g >= wf.HOST_GAP_SECONDS for g in want.values())
+
+
+def test_robots_gap_takes_max_with_base_gap():
+    """base_gap 更大时仍取大者（HOST_GAP_SECONDS 是下限不是定值）。"""
+    gaps = make_gaps({"a.example": CCC_ROBOTS}, base=90.0)
+    crawl_delay, effective = gaps.resolve("a.example")
+    assert crawl_delay == 60.0 and effective == 90.0
+
+
+def test_robots_gap_fetches_once_per_host():
+    """robots.txt 每主机只拉一次（进程内缓存）：多页同主机不重复请求。"""
+    calls: list[str] = []
+
+    def fetch(host: str, timeout: float) -> str | None:
+        calls.append(host)
+        return CCC_ROBOTS
+
+    gaps = wf.HostGaps(fetch=fetch)
+    host = "opendata-christchurchcity.hub.arcgis.com"
+    assert gaps.gap_for(host) == 60.0
+    assert gaps.gap_for(host) == 60.0
+    assert calls == [host]
+
+
+def test_robots_gap_disabled_fetch_is_pure_base():
+    """fetch=None 退化位：不碰网络，全部主机按缺省（单测/禁用语义）。"""
+    crawl_delay, gap = wf.HostGaps().resolve("teara.govt.nz")
+    assert crawl_delay is None and gap == wf.HOST_GAP_SECONDS
+
+
+# ---------- 逐主机间隔 × 一轮运行（issue #712 AC②③） ----------
+
+
+def test_process_items_waits_crawl_delay_on_same_host(api_factory, tmp_path):
+    """同主机第二页等满 robots 声明的 60s（CCC hub 形态——AC④ 的机制面）。"""
+    clock = FakeClock()
+    api = api_factory([])
+    gaps = make_gaps({"opendata-christchurchcity.hub.arcgis.com": CCC_ROBOTS})
+    fx = FakeFetcher([ok(), ok()])
+    ccc = "opendata-christchurchcity.hub.arcgis.com"
+    run([item(1, host=ccc), item(2, host=ccc)], api, fx, tmp_path, clock, gaps)
+    assert clock.sleeps == [60.0]  # 首页不等，第二页等满 60
+
+
+def test_process_items_mixed_hosts_wait_independently(api_factory, tmp_path):
+    """CCC→CCC→CKAN→CKAN→CCC：各主机间隔各自记账、从该主机上次导航起算（换主机
+    的时间也计入），换主机本身不等待。"""
+    clock = FakeClock()
+    api = api_factory([])
+    gaps = make_gaps(
+        {
+            "opendata-christchurchcity.hub.arcgis.com": CCC_ROBOTS,
+            "catalogue.data.govt.nz": CKAN_ROBOTS,
+        }
+    )
+    ccc = "opendata-christchurchcity.hub.arcgis.com"
+    ckan = "catalogue.data.govt.nz"
+    hosts = [ccc, ccc, ckan, ckan, ccc]
+    fx = FakeFetcher([ok() for _ in hosts])
+    run([item(i, host=h) for i, h in enumerate(hosts)], api, fx, tmp_path, clock, gaps)
+    # t=1000 起：item2 等 60 → t=1060；item4（CKAN 首条后 0s）等 10 → t=1070；
+    # item5 距 CCC 上次导航（t=1060）已过 10s，补差额 50 → t=1120
+    assert clock.sleeps == [60.0, 10.0, 50.0]
+
+
+def test_process_items_existing_hosts_keep_two_second_gap(api_factory, tmp_path):
+    """无声明主机回归面：退化位（fetch=None）下既有 2s 间隔行为零变化。"""
+    clock = FakeClock()
+    api = api_factory([])
+    fx = FakeFetcher([ok(), ok(), ok()])
+    run([item(1), item(2), item(3, host="netsafe.org.nz")], api, fx, tmp_path, clock, gaps=wf.HostGaps())
+    assert clock.sleeps == [wf.HOST_GAP_SECONDS]
+
+
+def test_process_items_logs_effective_gap_per_host(api_factory, tmp_path):
+    """AC②：每主机首条落一行 robots-gap 日志（声明值 crawlDelay + 生效值 gap）。"""
+    clock = FakeClock()
+    api = api_factory([])
+    gaps = make_gaps({"opendata-christchurchcity.hub.arcgis.com": CCC_ROBOTS, "teara.govt.nz": None})
+    fx = FakeFetcher([ok() for _ in range(3)])
+    ccc = "opendata-christchurchcity.hub.arcgis.com"
+    items = [item(1, host=ccc), item(2, host=ccc), item(3, host="teara.govt.nz")]
+    run(items, api, fx, tmp_path, clock, gaps)
+    rows = [json.loads(line) for line in (Path(tmp_path) / "wiki-fetch.log").read_text().splitlines()]
+    gap_rows = [r for r in rows if r["event"] == "robots-gap"]
+    assert len(gap_rows) == 2  # 每主机一行；同主机第二页不重复
+    by_host = {r["host"]: r for r in gap_rows}
+    assert by_host[ccc]["crawlDelay"] == 60.0
+    assert by_host[ccc]["gap"] == 60.0
+    assert by_host["teara.govt.nz"]["crawlDelay"] is None
+    assert by_host["teara.govt.nz"]["gap"] == wf.HOST_GAP_SECONDS
+
+
+# ---------- probe 间隔可观测（issue #712 AC②） ----------
+
+
+class StubProbeFetcher:
+    """probe 的 BrowserFetcher 替身（不依赖 playwright）。"""
+
+    _applied_ua = wf.DEFAULT_UA
+
+    def __init__(self, *a: Any, **k: Any) -> None:
+        pass
+
+    def __enter__(self) -> "StubProbeFetcher":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def fetch(self, url: str) -> wf.PageFetch:
+        return wf.PageFetch(title="Bond lodgement", text=LONG_TEXT, final_url=url)
+
+
+def test_probe_reports_effective_gap(monkeypatch, capsys):
+    """probe JSON 报 crawlDelay（声明值）与 gap（生效值）字段——CCC hub 形态。"""
+    monkeypatch.setattr(wf, "BrowserFetcher", StubProbeFetcher)
+    cfg = wf.RunConfig.from_env({"WIKI_FETCH_TOKEN": "t"})
+    gaps = make_gaps({"opendata-christchurchcity.hub.arcgis.com": CCC_ROBOTS})
+    rc = wf.probe("https://opendata-christchurchcity.hub.arcgis.com/content/x", cfg, gaps=gaps)
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert out["crawlDelay"] == 60.0
+    assert out["gap"] == 60.0
+
+
+def test_probe_without_declaration_reports_base_gap(monkeypatch, capsys):
+    """无声明主机：crawlDelay=None、gap=缺省 2s（观测面能区分两种来源）。"""
+    monkeypatch.setattr(wf, "BrowserFetcher", StubProbeFetcher)
+    cfg = wf.RunConfig.from_env({"WIKI_FETCH_TOKEN": "t"})
+    rc = wf.probe("https://teara.govt.nz/en/x", cfg, gaps=wf.HostGaps())
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert out["crawlDelay"] is None
+    assert out["gap"] == wf.HOST_GAP_SECONDS
+
+
+# ---------- main 装配（issue #712 AC① 装配面） ----------
+
+
+def test_main_wires_robots_gaps_into_the_run(api_factory, tmp_path, monkeypatch):
+    """生产入口装配 robots_gaps()：main 路径若落退化位，本测试红。"""
+    api = api_factory([item(1)])
+    monkeypatch.setenv("WIKI_FETCH_TOKEN", "sekrit")
+    monkeypatch.setenv("NODA_API_BASE", api.base)
+    monkeypatch.setenv("WIKI_FETCH_LOG", str(Path(tmp_path) / "run.log"))
+    monkeypatch.setattr(wf, "BrowserFetcher", lambda *a, **k: FakeFetcher([ok()]))
+    sentinel = wf.HostGaps(fetch=lambda host, timeout: CCC_ROBOTS)  # teara 也得 60
+    monkeypatch.setattr(wf, "robots_gaps", lambda: sentinel)
+    assert wf.main(["--limit", "1"]) == 0  # 单条首页：不触发任何 sleep
+    rows = [json.loads(l) for l in (Path(tmp_path) / "run.log").read_text().splitlines()]
+    assert any(r.get("event") == "robots-gap" and r.get("gap") == 60.0 for r in rows)
