@@ -34,6 +34,20 @@ Mac 版的同契约平移：管线只认两个接口，不变——
   5. RunConfig 缺省值面向容器：WIKI_FETCH_LOG 缺省 /dev/stdout（日志进 docker
      logs，由宿主包装器重定向 /var/log/noda-wiki-fetch.log，纳入既有 log-trim），
      WIKI_FETCH_PROFILE_DIR 缺省 /tmp/wiki-fetch-profile。
+  6. #711 取页容器适配（noda-apps issue 711）：
+     a. 渲染等待——goto(load) 后优先等 networkidle（网络静默 = SPA 内容面取齐的
+        信号），再以正文长度轮询做停稳确认（500ms 一次、连续两次无增长提前收工）；
+        封顶 15s（AC 的 ~8s 来自 CKAN 判例，但 CCC hub 内容 load 后 ~10.1s 才落地
+        ——8s 封顶探针实测只得 30 字壳页，按 AC③ 硬门放宽；见 RENDER_WAIT_CAP_MS
+        注）；正文还没出现期间不判稳；封顶/异常一律静默降级（拿现有形态），不报
+        错不重试；4xx/410 不等（gone 页干等纯浪费）。
+     b. 按主机 UA 模式表 HOST_UA_MODES——进表主机每次导航前切 UA：CKAN 预置
+        append（原生 UA + noda-wiki/1.0 追加，AC② 字面形态）；CCC hub 预置
+        native（纯原生不覆盖——探针实证 replace 与 append 都只渲染门户壳 30 字，
+        AC② 字面的 append 形态被 CCC hub 否决）；未启用主机维持缺省整串声明式
+        bot UA（replace）。同模式连续页不重发 CDP 覆盖。
+     表的台账对应行在 noda-apps nearbydata/wikisources.go（UAMode 字段）——跨仓
+     无自动对账，任一侧改动必须同步另一侧。
 其余（同主机间隔 ≥2s、挑战即停、正文不落盘、401 即停、退出码、
 --dry-run/--probe 语义）与 Mac 版逐字一致。
 
@@ -83,10 +97,39 @@ DEFAULT_CHROMIUM = "/usr/bin/chromium-browser"
 CHROMIUM_ARGS = ("--no-sandbox", "--disable-dev-shm-usage")
 # UA 自报（身份声明，非伪装）：headless 原生串带 HeadlessChrome 字样会被 CF 403
 # （2026-12-16 teara 对照实验，见文件头注差异 3）——缺省整串替换为声明式 bot UA；
-# append = Mac 版口径（原生串后追加 noda-wiki/1.0）。
+# append = Mac 版口径（原生串后追加 noda-wiki/1.0）；native = 纯原生不覆盖
+# （#711 降级位：append 标识也触发条件渲染的主机用）。
 UA_REPLACE = "replace"
 UA_APPEND = "append"
+UA_NATIVE = "native"
 DEFAULT_UA = "noda-bot/1.0 (+https://noda.co.nz)"
+
+# 按主机 UA 模式表（issue #711 AC②）：进表主机每次导航前切 UA，未列主机维持全局
+# 缺省（WIKI_FETCH_UA，缺省 replace）。
+# - CCC hub：UA 条件渲染主机——2026-12-17/18 r4s 探针 + 2026-12-18 Mac 复测：自报
+#   bot UA（replace）与「原生串+noda-wiki 追加」（append）都只渲染门户壳（30 字），
+#   只有纯原生 UA 才出全文（CDEM Event Point 702 字）→ 预置 native（AC②字面的
+#   append 形态被探针否决，见 issue 报告）。
+# - CKAN（catalogue.data.govt.nz）：#667 改道候选，Imperva 拦 HTTP 但 browser 通道
+#   可读（探针 3,179 字）；无 UA 条件渲染证据 → 预置 append（原生 UA + noda-wiki
+#   /1.0 追加，AC②字面形态）。
+# 台账对应行：noda-apps nearbydata/wikisources.go UAMode 字段（跨仓无自动对账，
+# 改一侧必同步另一侧）。
+HOST_UA_MODES: dict[str, str] = {
+    "opendata-christchurchcity.hub.arcgis.com": UA_NATIVE,
+    "catalogue.data.govt.nz": UA_APPEND,
+}
+
+# 渲染等待（issue #711 AC①）：goto(load) 后优先等 networkidle（网络静默 = SPA 内容
+# 面取齐的信号，r4s 探针实证形态），再以正文长度轮询做停稳确认（连续两次无增长）。
+# 封顶 15s：AC 的 ~8s 来自 CKAN 判例（load 时 0 字、8s 后 10.8K），但 CCC hub
+# 2026-12-18 Mac 复测内容 load 后 ~10.1s 才落地（壳 30 字平台期停滞 8.6s），8s
+# 封顶探针实测只得 30 字壳页——按 AC③ 硬门放宽到 15s 留余量；超时降级语义不变
+# （拿多少算多少，不报错不重试）。
+RENDER_WAIT_CAP_MS = 15_000
+RENDER_POLL_MS = 500
+RENDER_STABLE_POLLS = 2
+RENDER_LEN_JS = "() => (document.body ? document.body.innerText.length : 0)"
 
 # 挑战页 / 拦截页的可见文案。只看得到的内容；命中即停，不等待、不点选。
 CHALLENGE_MARKERS = (
@@ -136,6 +179,77 @@ def is_challenge(title: str, text: str) -> bool:
         return False
     head = f"{title}\n{text[:600]}".lower()
     return any(marker in head for marker in CHALLENGE_MARKERS)
+
+
+def ua_for_host(
+    host: str,
+    *,
+    table: dict[str, str],
+    default_mode: str,
+    native_ua: str,
+    ua_suffix: str = TOOL_VERSION,
+    ua_string: str = DEFAULT_UA,
+) -> str | None:
+    """该主机导航应生效的 UA 串；None = 不覆盖（浏览器原生串，#711）。
+
+    进表主机按表行模式，未列主机用 default_mode（全局 WIKI_FETCH_UA）。
+    append = 原生串 + noda-wiki/1.0 追加（后缀置空回退原生，Mac 版语义）；
+    replace = 整串声明式 bot UA（串置空回退原生）；native = 纯原生不覆盖。
+    """
+    mode = table.get(host, default_mode)
+    if mode == UA_NATIVE:
+        return None
+    if mode == UA_APPEND:
+        return f"{native_ua} {ua_suffix}" if ua_suffix else None
+    if mode == UA_REPLACE:
+        return ua_string or None
+    raise ConfigError(f"未知 UA 模式 {mode!r}（主机 {host}；只认 {UA_REPLACE}/{UA_APPEND}/{UA_NATIVE}）")
+
+
+def wait_for_render(
+    page: Any,
+    *,
+    cap_ms: int = RENDER_WAIT_CAP_MS,
+    poll_ms: int = RENDER_POLL_MS,
+    stable_polls: int = RENDER_STABLE_POLLS,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """goto 后的渲染等待（#711 AC①）：networkidle 优先 + 正文长度停稳轮询。
+
+    先等 networkidle（网络静默 = SPA 内容面取齐的信号；CCC hub 的内容 API 在
+    load 后 ~10s 才回，壳文本平台期会骗过单纯的长度轮询）；永不静默的页等满封顶
+    降级。随后正文长度轮询做停稳确认：连续 stable_polls 次无增长即收工；正文还没
+    出现（SPA boot 从 0 起步）期间不判稳。封顶/异常一律静默返回（降级取现有形态），
+    不报错不重试。
+    """
+    deadline = clock() + cap_ms / 1000
+    try:
+        page.wait_for_load_state("networkidle", timeout=cap_ms)
+    except Exception:  # noqa: BLE001 - 永不静默的页（长信标）：到点降级，不报错
+        pass
+    last = 0
+    stable = 0
+    seen = False
+    while True:
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return
+        sleep(min(poll_ms / 1000, remaining))
+        try:
+            n = page.evaluate(RENDER_LEN_JS) or 0
+        except Exception:  # noqa: BLE001 - 页面已导航走/会话关闭：降级，不报错
+            return
+        if n > 0:
+            seen = True
+        if seen:
+            if n <= last:
+                stable += 1
+                if stable >= stable_polls:
+                    return
+            else:
+                stable = 0
+        last = n
 
 
 # ---------- 接口 ----------
@@ -256,18 +370,35 @@ class BrowserFetcher:
         )
         self._page = self._ctx.pages[0] if self._ctx.pages else self._ctx.new_page()
         # 身份自报（只动 UA 串这一处，client hints 不动——不改其余指纹）：
+        # 进场先按全局缺省模式（WIKI_FETCH_UA）铺 UA，与旧版行为一致；进表主机
+        # （HOST_UA_MODES，#711）在每次 fetch 导航前按目标主机切换（_set_ua_for）。
         # replace = 整串声明式 bot UA（缺省；headless 原生串带 HeadlessChrome
-        # 字样会被 CF 403）；append = Mac 版口径（原生串后追加 noda-wiki/1.0）。
-        if self.ua_mode == UA_APPEND and self.ua_suffix:
-            native = self._page.evaluate("navigator.userAgent")
-            cdp = self._ctx.new_cdp_session(self._page)
-            cdp.send("Network.setUserAgentOverride", {"userAgent": f"{native} {self.ua_suffix}"})
-            self._page.goto("about:blank")
-        elif self.ua_mode == UA_REPLACE and self.ua_string:
-            cdp = self._ctx.new_cdp_session(self._page)
-            cdp.send("Network.setUserAgentOverride", {"userAgent": self.ua_string})
+        # 字样会被 CF 403）；append = Mac 版口径（原生串后追加 noda-wiki/1.0）；
+        # native = 不覆盖。
+        self._native_ua = self._page.evaluate("navigator.userAgent")
+        self._cdp = self._ctx.new_cdp_session(self._page)
+        self._applied_ua = self._native_ua  # 当前生效串（未覆盖 = 原生串）
+        initial = ua_for_host(
+            "", table={}, default_mode=self.ua_mode, native_ua=self._native_ua,
+            ua_suffix=self.ua_suffix, ua_string=self.ua_string,
+        )
+        if initial is not None:
+            self._cdp.send("Network.setUserAgentOverride", {"userAgent": initial})
+            self._applied_ua = initial
             self._page.goto("about:blank")
         return self
+
+    def _set_ua_for(self, host: str) -> None:
+        """把会话 UA 切到该主机应生效的串（#711）；与当前一致时不动（不重发）。"""
+        desired = ua_for_host(
+            host, table=HOST_UA_MODES, default_mode=self.ua_mode, native_ua=self._native_ua,
+            ua_suffix=self.ua_suffix, ua_string=self.ua_string,
+        )
+        target = self._native_ua if desired is None else desired
+        if target == self._applied_ua:
+            return
+        self._cdp.send("Network.setUserAgentOverride", {"userAgent": target})
+        self._applied_ua = target
 
     def __exit__(self, *exc: object) -> None:
         try:
@@ -280,6 +411,8 @@ class BrowserFetcher:
     def fetch(self, url: str) -> PageFetch:
         from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
 
+        host = urlsplit(url).hostname or ""
+        self._set_ua_for(host)  # #711：按主机切 UA（进表主机），导航前到位
         try:
             resp = self._page.goto(url, wait_until="load", timeout=NAV_TIMEOUT_MS)
         except PlaywrightTimeoutError:
@@ -287,6 +420,8 @@ class BrowserFetcher:
         except PlaywrightError as e:
             return PageFetch(error="error", detail=type(e).__name__, final_url=self._page.url)
         status = resp.status if resp is not None else 0
+        if 200 <= status < 400:
+            wait_for_render(self._page)  # #711 AC①：networkidle 优先 + 停稳轮询，封顶 15s 超时降级
         title = self._page.title()
         text = self._page.evaluate(EXTRACT_JS)
         final_url = self._page.url
@@ -321,8 +456,8 @@ class RunConfig:
         if not token:
             raise ConfigError("缺 WIKI_FETCH_TOKEN（容器由 --env-file /etc/noda/wiki-fetch.env 注入）")
         ua_mode = env.get("WIKI_FETCH_UA", UA_REPLACE).strip().lower()
-        if ua_mode not in (UA_REPLACE, UA_APPEND):
-            raise ConfigError(f"WIKI_FETCH_UA 只认 {UA_REPLACE} / {UA_APPEND}，收到 {ua_mode}")
+        if ua_mode not in (UA_REPLACE, UA_APPEND, UA_NATIVE):
+            raise ConfigError(f"WIKI_FETCH_UA 只认 {UA_REPLACE} / {UA_APPEND} / {UA_NATIVE}，收到 {ua_mode}")
         return cls(
             base=env.get("NODA_API_BASE", DEFAULT_BASE),
             token=token,
@@ -474,6 +609,7 @@ def probe(url: str, cfg: RunConfig) -> int:
         ua_string=cfg.ua_string,
     ) as fx:
         got = fx.fetch(url)
+    host = urlsplit(url).hostname or ""
     report = {
         "url": url,
         "finalUrl": got.final_url,
@@ -483,8 +619,9 @@ def probe(url: str, cfg: RunConfig) -> int:
         "title": got.title,
         "chars": len(got.text),
         "head": got.text[:300],
-        "uaMode": cfg.ua_mode,
-        "ua": cfg.ua_string if cfg.ua_mode == UA_REPLACE else cfg.ua_suffix,
+        # 该主机实际生效的 UA 模式与串（#711：进表主机可能与全局缺省不同）
+        "uaMode": HOST_UA_MODES.get(host, cfg.ua_mode),
+        "ua": fx._applied_ua,
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if not got.error else 3
