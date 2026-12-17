@@ -48,7 +48,13 @@ Mac 版的同契约平移：管线只认两个接口，不变——
         bot UA（replace）。同模式连续页不重发 CDP 覆盖。
      表的台账对应行在 noda-apps nearbydata/wikisources.go（UAMode 字段）——跨仓
      无自动对账，任一侧改动必须同步另一侧。
-其余（同主机间隔 ≥2s、挑战即停、正文不落盘、401 即停、退出码、
+     c. 按主机 robots 间隔（issue #712）：逐主机拉一次 https://{host}/robots.txt，
+        解析对本工具最适用组的 Crawl-delay（具名组 noda-bot/noda-wiki 优先，否则
+        * 组），生效间隔 = max(HOST_GAP_SECONDS, Crawl-delay)——robots 只能放宽，
+        不能收紧；缺声明/取不到/异常值一律回退 HOST_GAP_SECONDS（CCC hub 60s、
+        CKAN 10s 即由此生效，AC①）。间隔来源逐主机落一行 robots-gap 日志、probe
+        JSON 报 crawlDelay/gap 字段（AC② 可观测）。
+其余（同主机间隔 2s 下限、挑战即停、正文不落盘、401 即停、退出码、
 --dry-run/--probe 语义）与 Mac 版逐字一致。
 
 用法（容器内）：
@@ -81,8 +87,15 @@ DEFAULT_BASE = "https://noda.co.nz"
 DEFAULT_LIMIT = 50
 # Mac 版为 200；#666 实测服务端 fetch-queue 上限 100——客户端硬顶同步夹到 100
 HARD_LIMIT = 100
-# 同主机两次导航之间的最小间隔（验收 AC7：每主机间隔 ≥2s）
+# 同主机两次导航之间的最小间隔（验收 AC7：每主机间隔 ≥2s；#712 起为下限——
+# robots Crawl-delay 声明更大时按声明生效，见 HostGaps）
 HOST_GAP_SECONDS = 2.0
+# robots Crawl-delay（issue #712）：本工具在 robots.txt 具名组里认领的身份 token
+# （replace 串与 robots 拉取自报都用 noda-bot；append 后缀是 noda-wiki）
+ROBOTS_UA_TOKENS = ("noda-bot", "noda-wiki")
+# robots.txt 拉取超时与大小上限（取不到/超大一律按无声明回退，不拖慢节奏）
+ROBOTS_TIMEOUT_SECONDS = 20
+ROBOTS_MAX_BYTES = 262_144
 # 单页观察窗：导航最多等这么久
 NAV_TIMEOUT_MS = 90_000
 # 正文截断（服务端只取前 12000 字进闸，这里只是别把异常巨大的页面塞进请求体）
@@ -157,7 +170,7 @@ EXTRACT_JS = """
 
 # 运行日志允许出现的键——正文（text）永远不在其中
 LOG_KEYS = frozenset(
-    {"ts", "event", "url", "host", "purpose", "outcome", "status", "reason", "detail", "ms", "summary"}
+    {"ts", "event", "url", "host", "purpose", "outcome", "status", "reason", "detail", "ms", "summary", "gap", "crawlDelay"}
 )
 
 
@@ -526,6 +539,112 @@ def wait_for_host(
             sleep(wait)
 
 
+# ---------- 按主机 robots 间隔（issue #712） ----------
+
+
+def parse_crawl_delay(text: str, *, tokens: tuple[str, ...] = ROBOTS_UA_TOKENS) -> float | None:
+    """解析 robots.txt 全文，返回对本工具最适用组的 Crawl-delay 秒数；没有则 None。
+
+    组语义（robots 标准）：连续 User-agent 行同组（多别名共享组规则）；Crawl-delay
+    属于所在组、组内后值覆盖前值；新组开始（UA 行出现在规则行之后）后前组不外溢。
+    选组：具名组含本工具 token（大小写不敏感）→ 用该组的结论（没写 Crawl-delay
+    就是 None——具名组整体适用后 * 组不再看）；否则用 * 组；都没有 / 值不是正数
+    （空、非数字、负数、0）→ None，调用方回退 HOST_GAP_SECONDS。
+    """
+    delays: dict[str, float | None] = {}
+    agents: list[str] = []  # 当前组的 UA 名（小写）
+    group_delay: float | None = None  # 当前组的 Crawl-delay
+    saw_rule = False  # 自上一批 UA 行后是否见过规则行（区分「多别名」与「新组」）
+
+    def flush() -> None:
+        for name in agents:
+            delays[name] = group_delay
+
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()  # 整行注释与行内注释都不算规则
+        if not line or ":" not in line:
+            continue
+        field, _, value = line.partition(":")
+        field = field.strip().lower()
+        value = value.strip()
+        if field == "user-agent":
+            if saw_rule:  # 规则行之后又见 UA 行：前组收口，另起新组
+                flush()
+                agents, group_delay, saw_rule = [], None, False
+            if value:
+                agents.append(value.lower())
+        elif field == "crawl-delay":
+            saw_rule = True
+            try:
+                parsed = float(value)
+            except ValueError:
+                continue  # 异常值不覆盖组内已解析的合法值
+            if parsed > 0:
+                group_delay = parsed
+        else:
+            saw_rule = True  # disallow / allow / sitemap 等都算规则行
+    flush()
+    for token in tokens:
+        if token in delays:
+            return delays[token]
+    return delays.get("*")
+
+
+def _fetch_robots_text(host: str, timeout: float = ROBOTS_TIMEOUT_SECONDS) -> str | None:
+    """拉 https://{host}/robots.txt 全文（自报 bot UA）；任何失败按无声明处理（None）。
+
+    失败面（DNS/网络/4xx/5xx/CF 拦/超大文件）一律 None——robots 不可读只会让间隔
+    回退 HOST_GAP_SECONDS，不会让节奏更激进。
+    """
+    req = urllib.request.Request(f"https://{host}/robots.txt")
+    req.add_header("User-Agent", DEFAULT_UA)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            return resp.read(ROBOTS_MAX_BYTES).decode("utf-8", errors="replace")
+    except Exception:  # noqa: BLE001 - robots 取不到不是错误：回退缺省间隔
+        return None
+
+
+class HostGaps:
+    """逐主机生效间隔（#712 AC①）：max(HOST_GAP_SECONDS, robots Crawl-delay)。
+
+    robots.txt 每主机拉一次（resolve 进程内缓存）；fetch=None = 不读 robots 的
+    退化位（单测/禁用语义，全部主机按缺省）。robots 只能放宽间隔、不能收紧——
+    声明小于缺省或缺声明时生效值就是 HOST_GAP_SECONDS。
+    """
+
+    def __init__(
+        self,
+        base_gap: float = HOST_GAP_SECONDS,
+        fetch: Callable[[str, float], str | None] | None = None,
+        timeout: float = ROBOTS_TIMEOUT_SECONDS,
+    ):
+        self.base_gap = base_gap
+        self.timeout = timeout
+        self._fetch = fetch
+        self._cache: dict[str, tuple[float | None, float]] = {}
+
+    def resolve(self, host: str) -> tuple[float | None, float]:
+        """（robots 声明的 Crawl-delay 或 None，生效间隔）。每主机只解析一次。"""
+        if host not in self._cache:
+            delay: float | None = None
+            if self._fetch is not None:
+                text = self._fetch(host, self.timeout)
+                delay = parse_crawl_delay(text) if text else None
+            self._cache[host] = (delay, max(self.base_gap, delay or 0.0))
+        return self._cache[host]
+
+    def gap_for(self, host: str) -> float:
+        return self.resolve(host)[1]
+
+
+def robots_gaps() -> HostGaps:
+    """生产装配位：真的去读 robots.txt（main / probe 用；单测 monkeypatch 这一缝）。"""
+    return HostGaps(fetch=_fetch_robots_text)
+
+
 def process_items(
     items: list[dict[str, Any]],
     api: ApiClient,
@@ -533,14 +652,24 @@ def process_items(
     log: JsonlLog,
     clock: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
+    gaps: HostGaps | None = None,
 ) -> RunSummary:
-    """逐条：等主机间隔 → 取一页 → 上送（正文或失败上报）。令牌出问题就抛 TokenError 停下。"""
+    """逐条：解析本主机生效间隔 → 等主机间隔 → 取一页 → 上送（正文或失败上报）。
+
+    gaps 缺省退化位（不读 robots，全部 2s）；生产入口 main() 传 robots_gaps()
+    （#712）。每主机首条落一行 robots-gap 日志：声明值 crawlDelay + 生效值 gap
+    （AC② 可观测；同主机后续页不重复记）。
+    """
     summary = RunSummary(items=len(items))
     last_nav: dict[str, float] = {}
+    gaps = gaps if gaps is not None else HostGaps()
     for it in items:
         url, purpose = it["url"], it["purpose"]
         host = urlsplit(url).hostname or ""
-        wait_for_host(host, last_nav, clock=clock, sleep=sleep)
+        crawl_delay, gap = gaps.resolve(host)
+        if host not in last_nav:
+            log.write(event="robots-gap", host=host, crawlDelay=crawl_delay, gap=gap)
+        wait_for_host(host, last_nav, gap=gap, clock=clock, sleep=sleep)
         started = clock()
         last_nav[host] = started
         got = fetcher.fetch(url)
@@ -598,8 +727,11 @@ def resolve_limit(requested: int | None, env: dict[str, str] | None = None) -> i
     return min(raw, HARD_LIMIT)
 
 
-def probe(url: str, cfg: RunConfig) -> int:
+def probe(url: str, cfg: RunConfig, gaps: HostGaps | None = None) -> int:
     """单页试取：打印标题、字数、开头与判定，不上送。"""
+    host = urlsplit(url).hostname or ""
+    gaps = gaps if gaps is not None else robots_gaps()
+    crawl_delay, gap = gaps.resolve(host)  # AC②：生效间隔进报告（探针不做多页等待）
     with BrowserFetcher(
         cfg.profile_dir,
         headless=cfg.headless,
@@ -609,7 +741,6 @@ def probe(url: str, cfg: RunConfig) -> int:
         ua_string=cfg.ua_string,
     ) as fx:
         got = fx.fetch(url)
-    host = urlsplit(url).hostname or ""
     report = {
         "url": url,
         "finalUrl": got.final_url,
@@ -622,6 +753,9 @@ def probe(url: str, cfg: RunConfig) -> int:
         # 该主机实际生效的 UA 模式与串（#711：进表主机可能与全局缺省不同）
         "uaMode": HOST_UA_MODES.get(host, cfg.ua_mode),
         "ua": fx._applied_ua,
+        # 该主机生效间隔与其来源（#712 AC②）：crawlDelay=None = robots 无声明/取不到
+        "crawlDelay": crawl_delay,
+        "gap": gap,
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if not got.error else 3
@@ -678,7 +812,7 @@ def main(argv: list[str] | None = None) -> int:
             ua_mode=cfg.ua_mode,
             ua_string=cfg.ua_string,
         ) as fx:
-            summary = process_items(items, api, fx, log)
+            summary = process_items(items, api, fx, log, gaps=robots_gaps())
     except TokenError as e:
         print(f"令牌错误，本轮中止：{e}", file=sys.stderr)
         return 2
