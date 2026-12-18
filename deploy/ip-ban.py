@@ -66,7 +66,7 @@ cron：  */5 * * * *（deploy/crontab-r4s-host）
 CF/浏览器缓存挡住 → 豁免信号攒不够 3 个）：
 - /32 洪水分档：零 bot-UA 且 6h 零攻击命中 → 浏览器档 BAN32_BROWSER_REQ=300，
   其余仍 BAN32_REQ=60 严档
-- /32 洪水 TTL：首犯 BAN_TTL_FIRST=1 天，7 天内复犯升 BAN_TTL=7 天
+- /32 洪水 TTL：首犯/复犯统一 7 天（2026-12-19 业主裁定 req3；屡教不改 60d×3 升 nginx 永封）
   （state.history 记 cidr→上次洪水封禁 epoch，容量 500 裁最旧；老 state 无
   history 键自动补，结构兼容）
 - /24 行为封禁 7 天、攻击 URL 30 天、浏览器爆发豁免、SAFETY 闸均不变
@@ -200,6 +200,23 @@ OAI-SearchBot UA 仍按伪装计 bot、撞哨兵照封。
   140 条最坏 IPv6 混合 ~3670 < 4096——吸收 62 出口/日波峰不挤出真封禁。
 - MAX_PERSIST_LIST 40→26 重定容：AU edge +60 ASN 挤占后 persist v6 满载最坏
   3887 < 3896（4096-200 防线）；生产实况 4/40 收紧零痛感。
+
+2026-12-19 五要求对齐 review（业主定标准：①真人零影响 ②著名 SEO/GEO 零影响
+③恶意攻击/数据拉取封 7 天 ④屡教不改 nginx 永封 ⑤坚持不懈慢速拉取封 7 天不入
+永封；多次 review 不能不封也不能误封）：
+- 修复①（req3 对齐）：BAN_TTL_FIRST 1→7 天与复犯统一——「恶意攻击/数据拉取
+  封 7 天」业主明示；#37 的 1 天降档是误封 bound 旧策，已被 browser-tier 折算
+  阈值+豁免配额帽+SAFETY+IP 优先白名单取代；reason 保留 first/repeat 标记。
+- 修复②（req4 落地）：屡教不改账本 state.offenses（60d 窗）+ is_repeat_offender
+  纯函数 + 第 3 次封禁即迁 state.permanent → render_origin_blacklist 渲染
+  ip-permanent.geo 源站永封（不过 TTL、不进 CF 黑名单、不经 verify 观察窗）；
+  flood/attack/trip 三提案路径防重入（permanent cidr 不再提案）；sweep_exempt_bans
+  同闸清退永封误封；TG 通报；解除=手动清 state.permanent。
+- req2 复核：著名 SEO/GEO 引擎（Semrush/Yandex/Baidu/Moz 等）由 SELFID 子串
+  （bot/spider/crawler）+ cf.client.bot + CLOUD carrier UA 豁免 + origin 层
+  官方段扣除/carrier 不入集四层覆盖，零改动零风险。
+- req5 复核：persist 网（14d×4 到访日+40req+零 sw.js/manifest 信号+零 304 双
+  铁证否决）即「坚持不懈拉取」通道，随 dc 规则 block，不入永封——语义满足。
 
 2026-12-19 紧急全站挑战（#46 业主拍板「被集中攻击时 NZ 页也要 challenge」）：
 geo-challenge 规则条款可切换紧急形态——挑战 zone 全部流量（NZ/AU/TW、admin、
@@ -1386,8 +1403,11 @@ EXTRA_CRAWLER_NETS = [ipaddress.ip_network(c) for c in EXTRA_CRAWLER_RANGES]
 WINDOW_CAP = 1800                            # 单次扫描窗口上限 30 分钟
 WINDOW_DEFAULT = 300                         # 首次运行/状态缺失默认 5 分钟
 ROLL_HOURS = 6                               # /24 行为滚动窗口
-BAN_TTL = 7 * 24 * 3600                      # 封禁 7 天（/24 行为封禁；/32 洪水 7 天内复犯）
-BAN_TTL_FIRST = 24 * 3600                    # #37 /32 洪水首犯 1 天（原 7 天降档）
+BAN_TTL = 7 * 24 * 3600                      # 封禁 7 天（/24 行为封禁；洪水首犯/复犯统一）
+BAN_TTL_FIRST = 7 * 24 * 3600                # 2026-12-19 业主裁定「恶意攻击/数据拉取封 7 天」：
+                                             # 洪水首犯 1→7 天与复犯同值（#37 的 1 天降档是
+                                             # 误封 bound 旧策，已被豁免帽+SAFETY+IP 优先取代；
+                                             # reason 保留 first/repeat 标记供审计，屡教不改升永封）
 BAN24_MIN_REQ = 40                           # /24 封禁：6h 请求下限
 BAN24_MIN_IPS = 3                            #   不同 IP 下限（轮换签名）
 BAN24_MAX_ASSET_RATIO = 0.05                 #   静态资源占比上限（真浏览器必带资源）
@@ -1398,6 +1418,8 @@ BROWSER_SIGNAL_MIN = 3                       # 真人豁免：浏览器生命周
 BROWSER_EXEMPT_CAP = 3                       # 豁免配额帽：24h 内满 3 轮停用豁免（2026-12-19 业主裁定）
 BROWSER_EXEMPT_WINDOW = 24 * 3600            # 豁免记账窗（满帽 24h 后自动恢复）
 MAX_EXEMPT_TRACK = 500                       # 豁免记账容量（按最近活动裁最旧）
+STRIKE_WINDOW = 60 * 24 * 3600               # 屡教不改记账窗（60 天内封禁次数）
+STRIKES_TO_PERMANENT = 3                     # 2026-12-19 业主裁定「屡教不改直接 nginx 永封」
 ATTACK_MIN = 5                               # 攻击 URL 命中下限（6h 滚动窗内按源 IP）
 ATTACK_TTL = 30 * 24 * 3600                  # 攻击型封禁 30 天
 MAX_ENTRIES = 140                            # 黑名单容量上限（2026-12-19 64→140 业主裁定：
@@ -2449,14 +2471,15 @@ def record_trip_samples(samples, events, now):
     return out
 
 
-def apply_trip_proposals(events, bans, proposals):
+def apply_trip_proposals(events, bans, proposals, permanent=None):
     """tripwire 提案并入 proposals（main 的原内联逻辑，#18 起日志带 UA 样本）。
-    返回本轮新增提案 [(cidr, reason, ttl)]；已在 proposals/bans 的 cidr 跳过
-    （既有判例）。SAFETY 复核由调用方统一执行。"""
+    返回本轮新增提案 [(cidr, reason, ttl)]；已在 proposals/bans/permanent 的
+    cidr 跳过（既有判例+2026-12-19 永封防重入）。SAFETY 复核由调用方统一执行。"""
     new = []
     uas = trip_ua_map(events)
     for cidr, (reason, ttl) in trip_bans(events).items():
-        if cidr not in proposals and cidr not in bans:
+        if cidr not in proposals and cidr not in bans \
+                and (permanent is None or cidr not in permanent):
             proposals[cidr] = (reason, ttl)
             new.append((cidr, reason, ttl))
             log("candidate %s: %s（tripwire 自报，SAFETY 复核后生效）ua=%s"
@@ -2618,10 +2641,11 @@ def exempt_round_note(ex_recs, cnt, window_secs, now):
 ORIGIN_GEO_DIR = "/opt/noda/noda-infra/docker/volumes/ops-logs/nginx-geo"
 ORIGIN_GEO_FILE = ORIGIN_GEO_DIR + "/ip-blacklist.geo"
 ORIGIN_DC_FILE = ORIGIN_GEO_DIR + "/dc-global.geo"   # build-dc-global-geo.py 渲染
+ORIGIN_PERM_FILE = ORIGIN_GEO_DIR + "/ip-permanent.geo"  # 屡教不改永封（不过 TTL）
 ORIGIN_CONTAINER = "noda-static-prod"
 
 
-def render_origin_blacklist(bans, log, state):
+def render_origin_blacklist(bans, permanent, log, state):
     """黑名单镜像到源站 nginx geo include（变更才写 + reload 限频）。
 
     同一份 SAFETY 复核过的 bans 渲染 CIDR 条目——隧道侧 $remote_addr 只有
@@ -2640,28 +2664,40 @@ def render_origin_blacklist(bans, log, state):
         dc_lines = set(open(ORIGIN_DC_FILE).read().split())  # 重复=radix 报错）
     except OSError:
         dc_lines = set()
-    body_lines = []
-    for cidr in sorted(bans):
-        net = ipaddress.ip_network(cidr)
+    def vet(net):
         if any(ipaddress.ip_address(o) in net for o in OWNER_IPS):
-            continue                       # 双保险：站主 IP 永不入源站名单
+            return None                    # 双保险：站主 IP 永不入源站名单
         if str(net) in dc_lines:
-            continue                       # dc-global 同前缀已封，镜像去重
-        body_lines.append("%s 1;" % net)
+            return None                    # dc-global 同前缀已封，镜像去重
+        return "%s 1;" % net
+
+    body_lines = [v for v in (vet(ipaddress.ip_network(c))
+                              for c in sorted(bans)) if v]
     body = ("# generated by ip-ban.py — do not edit\n%s\n"
             % "\n".join(body_lines))
+    perm_lines = [v for v in (vet(ipaddress.ip_network(c))
+                              for c in sorted(permanent)) if v]
+    perm_body = ("# generated by ip-ban.py — 屡教不改永封（60d 窗 3 strikes），"
+                 "解除需手动清 state.permanent\n%s\n" % "\n".join(perm_lines))
     try:
         old = (open(ORIGIN_GEO_FILE).read()
                if os.path.exists(ORIGIN_GEO_FILE) else "")
-        if old == body:
+        perm_old = (open(ORIGIN_PERM_FILE).read()
+                    if os.path.exists(ORIGIN_PERM_FILE) else "")
+        if old == body and perm_old == perm_body:
             return
-        for ln in body_lines:
+        for ln in body_lines + perm_lines:
             if not re.match(r"^[0-9a-fA-F:.]+/\d{1,3} 1;$", ln):
                 log("origin-geo: BAD LINE dropped: %r" % ln)
                 return
-        with open(ORIGIN_GEO_FILE + ".tmp", "w") as f:
-            f.write(body)
-        os.replace(ORIGIN_GEO_FILE + ".tmp", ORIGIN_GEO_FILE)
+        if body != old:
+            with open(ORIGIN_GEO_FILE + ".tmp", "w") as f:
+                f.write(body)
+            os.replace(ORIGIN_GEO_FILE + ".tmp", ORIGIN_GEO_FILE)
+        if perm_body != perm_old:
+            with open(ORIGIN_PERM_FILE + ".tmp", "w") as f:
+                f.write(perm_body)
+            os.replace(ORIGIN_PERM_FILE + ".tmp", ORIGIN_PERM_FILE)
         now = int(time.time())
         if now - (state.get("last_origin_reload") or 0) < 300:
             log("origin-geo: file updated, reload deferred (rate-limit 5m)")
@@ -2670,10 +2706,17 @@ def render_origin_blacklist(bans, log, state):
         subprocess.run(["docker", "exec", ORIGIN_CONTAINER,
                         "nginx", "-s", "reload"],
                        capture_output=True, text=True, timeout=120)
-        log("origin-geo: mirrored %d bans → nginx reload signaled"
-            % len(body_lines))
+        log("origin-geo: mirrored %d bans + %d permanent → nginx reload "
+            "signaled" % (len(body_lines), len(perm_lines)))
     except Exception as e:
         log("origin-geo: render/reload failed (non-fatal): %s" % e)
+
+
+def is_repeat_offender(offense_epochs, now):
+    """屡教不改判定（纯函数，单测直接打）：STRIKE_WINDOW 内封禁次数达
+    STRIKES_TO_PERMANENT 即永封。offense_epochs=历史封禁 epoch（含本次）。"""
+    return sum(1 for t in offense_epochs if t > now - STRIKE_WINDOW) \
+        >= STRIKES_TO_PERMANENT
 
 
 def main():
@@ -2819,7 +2862,8 @@ def main():
         cidr = ip + "/%s" % ("128" if ipaddress.ip_address(ip).version == 6
                              else "32")
         cnt = st[0]
-        if cnt < floor_th or cidr in bans or ip in OWNER_IPS:
+        if (cnt < floor_th or cidr in bans or cidr in permanent
+                or ip in OWNER_IPS):
             continue
         ah = ip_attack.get(ip, 0)
         ex_recs = [t for t in exempts.get(cidr, ())
@@ -2863,7 +2907,8 @@ def main():
             continue
         cidr = ip + "/%s" % ("128" if ipaddress.ip_address(ip).version == 6
                              else "32")
-        if cidr not in proposals and cidr not in bans and ip not in OWNER_IPS:
+        if (cidr not in proposals and cidr not in bans
+                and cidr not in permanent and ip not in OWNER_IPS):
             proposals[cidr] = ("attack-urls %d hits/%dh" % (ah, ROLL_HOURS),
                                ATTACK_TTL)
             log("candidate %s: attack-url hits=%d" % (cidr, ah))
@@ -2872,7 +2917,7 @@ def main():
     # 站主/官方爬虫段兜底交给 apply_safety（提案含站主 IP 或撞白名单段即拒）。
     # #18 取证增强：candidate 日志带 UA 样本；命中样本入 state 环形缓冲
     # （ip/ua/referer/时间——源站日志只留 8 小时，state 是唯一长期取证面）。
-    apply_trip_proposals(events, bans, proposals)
+    apply_trip_proposals(events, bans, proposals, permanent=permanent)
 
     # ---- 紧急全站挑战（#46）：集中指纹攻击自动触发；条款在下方 CF 同步生效，
     # 到期解除在通知段（geo 已拉回 canonical 后发 TG）----
@@ -2915,10 +2960,27 @@ def main():
     # 白名单防误伤闸：含站主 IP / 与官方爬虫段或 ALLOW_CIDRS 交集 → 拒绝
     apply_safety(proposals)
 
+    offenses = state.setdefault("offenses", {})
+    permanent = state.setdefault("permanent", {})
     new_bans = []
     for cidr, (reason, ttl) in proposals.items():
         bans[cidr] = {"until": now + ttl, "banned_at": now,
                       "reason": reason, "ttl": ttl}
+        # ---- 屡教不改账本（2026-12-19 业主裁定「屡教不改直接 nginx 永封」）----
+        # 60 天窗口内第 3 次封禁 → 迁出 bans 入 permanent（不过 TTL、不进 CF
+        # 黑名单、不经 verify 观察窗），由 render_origin_blacklist 渲染
+        # ip-permanent.geo 源站永封；sweep_exempt_bans 同闸清退误封。
+        rec = [t for t in offenses.get(cidr, []) if t > now - STRIKE_WINDOW]
+        rec.append(now)
+        offenses[cidr] = rec
+        if is_repeat_offender(rec, now) and cidr not in permanent:
+            del bans[cidr]
+            permanent[cidr] = {"at": now, "reason": reason, "strikes": len(rec)}
+            log("permanent: %s 60d 内 strikes=%d → nginx 永封（ip-permanent.geo）"
+                % (cidr, len(rec)))
+            tg("ip-ban: %s 屡教不改 ×%d（60 天窗），nginx 永封；解除需手动清 "
+               "state.permanent" % (cidr, len(rec)))
+            continue
         new_bans.append((cidr, reason, ttl))
 
     # ---- 容量裁剪（#45：tripwire 优先挤出，轨迹交通知段 TG 通报）----
@@ -2935,6 +2997,7 @@ def main():
     # ---- 豁免面对账清退（2026-11-22 Ahrefs 判例根治：修复日存量条目不再
     # 等 TTL 自然过期，立即清退并触发 CF 同步）----
     unbanned = unbanned + sweep_exempt_bans(bans, allowed)
+    unbanned = unbanned + sweep_exempt_bans(permanent, allowed)  # 永封面同闸清退误封
 
     # ---- 封禁后源站验证（观察窗内被封 IP 仍现于源站=CF 执行缺口，TG 告警）----
     verify = state.get("verify") or {}
@@ -3021,7 +3084,7 @@ def main():
     state["unsynced"] = unsynced
     state["geo_guard"] = geo_guard
     state["rule_guard"] = rule_guard
-    render_origin_blacklist(bans, log, state)  # 源站镜像层（非 r4s 环境静默跳过）
+    render_origin_blacklist(bans, permanent, log, state)  # 源站镜像层+永封
     if not unsynced:
         state["persist_listed"] = persist_hits   # 全 zone 同步成功才记账，失败下轮重试
 

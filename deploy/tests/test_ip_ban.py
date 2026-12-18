@@ -831,10 +831,11 @@ def test_flood32_browser_tier_edge_299_not_banned(ip_ban):
     assert ip_ban.decide_flood32(299, 0, 0, 0, 0, NOW, 300) is None
 
 
-def test_flood32_browser_tier_350_first_ban_1day(ip_ban):
-    """零 bot-UA+零攻击 350req → 封 1 天，reason 带 browser-tier/first"""
+def test_flood32_browser_tier_350_first_ban_7day(ip_ban):
+    """零 bot-UA+零攻击 350req → 封 7 天（2026-12-19 业主裁定 req3：恶意攻击/
+    数据拉取封 7 天，首犯复犯统一），reason 带 browser-tier/first"""
     reason, ttl = ip_ban.decide_flood32(350, 0, 0, 0, 0, NOW, 300)
-    assert ttl == ip_ban.BAN_TTL_FIRST == 24 * 3600
+    assert ttl == ip_ban.BAN_TTL_FIRST == ip_ban.BAN_TTL == 7 * 24 * 3600
     assert "browser-tier" in reason and "first" in reason
     assert "350 req/300s" in reason
 
@@ -851,13 +852,13 @@ def test_flood32_prior_over_7d_counts_as_first(ip_ban):
     """前科超过 7 天 → 重新按首犯 1 天"""
     reason, ttl = ip_ban.decide_flood32(350, 0, 0, 0, NOW - 8 * 24 * 3600,
                                         NOW, 300)
-    assert ttl == 24 * 3600 and "first" in reason
+    assert ttl == 7 * 24 * 3600 and "first" in reason
 
 
 def test_flood32_mixed_botua_90req_still_60_tier(ip_ban):
     """混 1 条 bot-UA 90req → 仍按 60 严档封（首犯 1 天）"""
     reason, ttl = ip_ban.decide_flood32(90, 1, 0, 0, 0, NOW, 216)
-    assert ttl == 24 * 3600
+    assert ttl == 7 * 24 * 3600
     assert "strict-tier" in reason and "first" in reason
 
 
@@ -869,7 +870,7 @@ def test_flood32_sub_threshold_botua_not_banned(ip_ban):
 def test_flood32_attack_history_below_min_blocks_browser_tier(ip_ban):
     """6h 内 1-4 次攻击命中（不够 30d 线）→ 不享受浏览器档，按 60 严档"""
     reason, ttl = ip_ban.decide_flood32(90, 0, 0, 2, 0, NOW, 216)
-    assert ttl == 24 * 3600 and "strict-tier" in reason
+    assert ttl == 7 * 24 * 3600 and "strict-tier" in reason
 
 
 def test_flood32_attack_min_30d_unchanged(ip_ban):
@@ -913,7 +914,7 @@ def test_flood32_browser_exempt_cap_3rounds(ip_ban):
     reason, ttl = ip_ban.decide_flood32(100, 0, 5, 0, 0, NOW, 60,
                                         exempt_rounds_24h=3)
     assert "browser-tier" in reason and "first" in reason
-    assert ttl == ip_ban.BAN_TTL_FIRST == 24 * 3600
+    assert ttl == ip_ban.BAN_TTL == 7 * 24 * 3600
     # 满帽 + 7 天内有洪水前科 → 复犯 7 天
     reason, ttl = ip_ban.decide_flood32(100, 0, 5, 0, NOW - 3600, NOW, 60,
                                         exempt_rounds_24h=3)
@@ -925,6 +926,18 @@ def test_flood32_browser_exempt_cap_3rounds(ip_ban):
     reason, ttl = ip_ban.decide_flood32(30, 1, 0, 0, 0, NOW, 60,
                                         exempt_rounds_24h=0)
     assert "strict-tier" in reason
+
+
+def test_is_repeat_offender_3_strikes_in_60d(ip_ban):
+    """屡教不改判定（2026-12-19 业主裁定 req4）：60 天窗内 3 次封禁即永封；
+    2 次不升；旧账（>60d）不计入"""
+    assert ip_ban.STRIKES_TO_PERMANENT == 3
+    now = 1790000000
+    assert not ip_ban.is_repeat_offender([now - 3600, now - 60], now)
+    assert ip_ban.is_repeat_offender(
+        [now - 59 * 86400, now - 3600, now - 60], now)
+    assert not ip_ban.is_repeat_offender(
+        [now - 61 * 86400, now - 3600, now - 60], now)   # 最旧一笔出窗
 
 
 def test_exempt_round_note_records_only_real_saves(ip_ban):
@@ -962,7 +975,7 @@ def test_flood32_browser_exempt_unchanged(ip_ban):
 def test_flood32_botua_disables_exempt(ip_ban):
     """有 bot-UA 时生命周期信号不构成豁免（豁免要求零 bot-UA）"""
     reason, ttl = ip_ban.decide_flood32(90, 1, 3, 0, 0, NOW, 216)
-    assert ttl == 24 * 3600          # 严档封禁而非豁免
+    assert ttl == 7 * 24 * 3600      # 严档封禁而非豁免（2026-12-19 TTL 统一 7 天）
 
 
 # ---- 机房 ASN 常驻规则（2026-10-24 #38，GA4 低慢速分布式爬虫，用户裁定）----
