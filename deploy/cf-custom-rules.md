@@ -12,7 +12,7 @@
 | # | 描述 | action | 维护方 |
 |---|---|---|---|
 | 1 | ip-range-blacklist auto（28 段） | block | ip-ban.py 自动 |
-| 2 | datacenter-asn-block auto（247 ASN 两分支：滥用 234 无 UA 豁免/大云 13 保留；10-26 扩容 + 11-19 HK 机房全禁批 216——AS218785 判例，RIPE+APNIC 全量筛查，剔除住宅 ISP/误报 7+112 个） | block | ip-ban.py 自动 |
+| 2 | datacenter-asn-block auto（271 ASN 两分支：滥用 258 无 UA 豁免/大云 13 保留；10-26 扩容 + 11-19 HK 机房全禁批 216——AS218785 判例 + 12-19 NZ 机房批 24——AS61138 Zappie 判例，APNIC delegated 695 ASN 全量 Cymru 实锤，剔除住宅 ISP/政府/IX/非开放托管） | block | ip-ban.py 自动 |
 | 3 | block empty/fake/script user agent（11-28 起收编：AHREFS 段豁免） | block | ip-ban.py 托管（2026-11-28 `apply_ua_rule` 自愈，前同手工） |
 | 4 | geo-challenge merged 2026-11-07（www added 2026-11-17；Google ASN exempt 2026-11-23；AHREFS 段 exempt 2026-11-28）：admin non-NZ + web non-NZ/AU（apex+www 两 host；静态五段+Google ASN 豁免） | managed_challenge | ip-ban.py 守护（#19 `apply_geo_rule`：默认 observe 漂移只告警零回写；`GEO_RULE_MODE=enforce` 后拉回/重建；canonical 表达式 2026-11-28 更新） |
 | 5 | cdn-hotlink-block（Referer 反盗链，ip-ban.py 维护） | block | ip-ban.py 自动 |

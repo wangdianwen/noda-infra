@@ -227,6 +227,36 @@ def test_dc_expression_hk_batch_in_abuse_branch_and_length_guard(ip_ban):
     assert len(expr) < 4096
 
 
+def test_dc_asns_cover_nz_datacenter_batch(ip_ban):
+    """2026-12-19 判例：103.208.85.203（AS61138 Zappie Host，奥克兰机房）flood
+    74req/60s 被 /32 封禁——NZ 在 geo 白名单区（挑战只盖非 NZ/AU/TW），机房
+    ASN 不列名单=零挑战直达源站。用户裁定「新西兰的机房也封」（对照 11-19
+    HK 批）：APNIC delegated 695 个 NZ ASN 全量 Team Cymru 实锤 + 逐 org
+    whois 复核筛出 24 个机房/托管 ASN 入滥用分支"""
+    assert 61138 in ip_ban.DATACENTER_ASNS         # 本案主犯 Zappie Host
+    assert 45179 in ip_ban.DATACENTER_ASNS         # SiteHost
+    assert 24459 in ip_ban.DATACENTER_ASNS         # Rimu Hosting
+    assert 139580 in ip_ban.DATACENTER_ASNS        # Rimu 二号（双牌先例）
+    assert 140872 in ip_ban.DATACENTER_ASNS        # Catalyst Cloud
+    assert 133499 in ip_ban.DATACENTER_ASNS        # HostRoyale NZ 牌（203020/207990 同族）
+    # 住宅/固网 ISP 与关键基建不得混入（NZ 是主市场，误伤真人/基建=致命）
+    assert 4771 not in ip_ban.DATACENTER_ASNS      # Spark
+    assert 23655 not in ip_ban.DATACENTER_ASNS     # 2degrees Networks（固网）
+    assert 17435 not in ip_ban.DATACENTER_ASNS     # One NZ/Vodafone NG
+    assert 23869 not in ip_ban.DATACENTER_ASNS     # InternetNZ（.nz TLD SRS/DNS）
+    assert 136990 not in ip_ban.DATACENTER_ASNS    # IRD（税务局云）
+    assert 138980 not in ip_ban.DATACENTER_ASNS    # Mega（云存储，非开放托管）
+
+
+def test_dc_expression_nz_batch_in_abuse_branch(ip_ban):
+    """NZ 批同落滥用分支（无 UA 豁免）——机房流量吃过 geo 白名单免挑战红利，
+    伪造 bot UA 的老洞不能重开；261 ASN 后表达式仍低于 CF 4096 上限"""
+    expr = ip_ban.build_dc_expression(ip_ban.parse_cidrs(""))
+    abuse = expr.split(") or (")[0]
+    assert "61138" in abuse and "140872" in abuse
+    assert len(expr) < 4096
+
+
 def test_dc_expression_dead_hosts_clause(ip_ban):
     """死站收口第三分支（2026-11-19 攻击判例）：liuyao/snagme 整 host block——
     挑战盲区入口（geo-challenge 只盖 admin 非 NZ + apex/www 非 NZ/AU/TW）
@@ -924,8 +954,9 @@ def test_dc_expression_exempts_selfid_ai_crawlers(ip_ban):
 def test_abuse_and_cloud_asns_partition(ip_ban):
     """235+13 拆分覆盖原 19 个+10-26 扩容 11 个+10-26 终验补录 19148+
     11-19 HK 机房批 216（用户裁定）+11-19 attack-urls 判例批 48090
-    +11-22 姊妹 ASN 批 396356/207990，无交集无遗漏"""
-    assert len(ip_ban.ABUSE_ASNS) == 237 and len(ip_ban.CLOUD_ASNS) == 13
+    +11-22 姊妹 ASN 批 396356/207990+12-19 NZ 机房批 24（用户裁定），
+    无交集无遗漏"""
+    assert len(ip_ban.ABUSE_ASNS) == 261 and len(ip_ban.CLOUD_ASNS) == 13
     assert set(ip_ban.ABUSE_ASNS) & set(ip_ban.CLOUD_ASNS) == set()
     assert set(ip_ban.DATACENTER_ASNS) == set(ip_ban.ABUSE_ASNS) | set(ip_ban.CLOUD_ASNS)
     # 10-26 批回归锁:GA 溯源定案的 11 家不得缺失,大云 13 家不得误挪

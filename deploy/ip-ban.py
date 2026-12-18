@@ -231,7 +231,10 @@ PERSIST_MIN_REQS = 40                # 累计请求下限：真人日访 1-3 条
                                     # 上下文整页冷加载 45+ 条，4 天即 ~180（2026-10-25
                                     # 三出口实测：_next×89+geo.json×3+graphql×9）
 MAX_PERSIST_TRACK = 3000             # 档案容量（按 last 裁最旧）
-MAX_PERSIST_LIST = 48                # 名单上限：与 dc 规则共用 4095 字符表达式须留余量
+MAX_PERSIST_LIST = 40                # 名单上限：与 dc 规则共用 4095 字符表达式须留余量
+                                     # （48→40，2026-12-19 NZ 机房批 +24 ASN 挤占表达式
+                                     # 161 字符后按 persist 满载最坏情形重定容；生产
+                                     # 实况 4/48，收紧零痛感）
                                     # （CF 单规则表达式 4095 字符；Free 版自定义
                                     #  规则上限 5 条，2026-10-25 实测 "6 out of 5"）。
                                     # 2026-11-19 HK 机房批 216 ASN 后 80→48 重平衡：
@@ -546,6 +549,45 @@ ABUSE_ASNS = (
                     # 实证 194.31.179.168/195.3.137.167 14 天 4 到访日零信号零 304
                     # 进 persist 挑战名单——Team Cymru org HR-CUSTOMER HostRoyale
                     # 同公司；此前只吃到 persist 软防线，ASnum 名单漏接）
+    # ---- 2026-12-19 NZ 机房全禁批（用户裁定「新西兰的机房也封」，对照 11-19
+    # HK 批；本案触发）----
+    # 判例：103.208.85.203（AS61138 Zappie Host，奥克兰机房）flood 74req/60s
+    # 被 /32 封 30 天——但 NZ 在 geo 白名单区（挑战只盖非 NZ/AU/TW），AS61138
+    # 不在 DC 名单=同机房任意 IP 零挑战直达源站，与 AS218785 判例同构
+    # （challenge 拦不住能解挑战的浏览器 bot，机房 IP 必须 ASN block）。
+    # 方法论：APNIC delegated 695 个 NZ ASN 全量 Team Cymru 实锤 org + 机房/
+    # 托管关键词过滤 + 逐 org whois 复核，24 个入列；排除面与 HK 批同纪律——
+    # 住宅/固网 ISP（Spark 4771、One NZ/Vodafone 17435、2degrees 23655/9790、
+    # Voyager 9343/9872/18202、ICONZ 4770）、IX、高校/政府/关键基建（InternetNZ
+    # SRS/DNS 23869、IRD 136990）、通信云（TalkACloud 63979、CloudLink
+    # 139020）、云存储（Mega 138980）、MSP（CloudSource 64076）、托管语音
+    # （Digital Island 56186）、商务 ISP（Devoli/FourG 132391）一律不混入。
+    61138,          # ZAPPIE-HOST-AS - Zappie Host LLC（103.208.85.0/24 奥克兰，
+                    # 本案 flood 主犯；RIPE 注册、实控 NZ 机房）
+    24459,          # RIMUHOSTING-AS-AP - Rimu Hosting
+    139580,         # RIMUHOSTING-AS-AP 二号（同公司双牌，212238/60068 先例）
+    45179,          # SITEHOST-AS-AP - SiteHost New Zealand
+    64054,          # SITEHOST-AS-AP - SiteTech Solutions（SiteHost 系网络牌）
+    38294,          # SERVERWORKS-NZ-AP - Serverworks
+    55715,          # ADVANCEDDATACENTRES-NZ - Advanced Data Centres Limited
+    58936,          # MHAL-AS-AP - Managed Hosted Applications
+    132074,         # ATLANTECH-NZ - Atlantech Hosted Solutions
+    132083,         # FCSL-AS-AP - Foundation Cloud Services
+    133393,         # NAKIHOST-AS-AP - Naki Host
+    133499,         # HOSTROYALETECHNOLOGIES-AS-AP - HostRoyale 三号 ASN（NZ 牌；
+                    # 主牌 203020/二号 207990 已列，跨注册局换牌先例）
+    133950,         # HOOPLAHOSTING-AS-AP - Hoopla Hosting
+    134192,         # CLOUDSQUARED-AS-AP - CloudSquared
+    150154,         # CLOUDSQUARED-AS-AP 二号（同公司双牌）
+    135112,         # VPSNINE-AS-AP - Sharenet（VPS 出售商）
+    136499,         # TMGCLOUDLAND-AS-AP - TMG Cloudland
+    136500,         # NORTHCLOUDLIMITED-AS-AP - NorthCloud
+    137257,         # LOCALHOST-AS-AP - Localhost Limited
+    139054,         # DATACENTRELIMITED-AS-AP - Auckland Data Centre
+    139686,         # FRCHI-AS-AP - Free Range Cloud Hosting
+    139861,         # CLOUDTORQUE-AS-AP - Cloud Torque Global
+    140872,         # CATALYSTCLOUD-AS-AP - Catalyst Cloud（NZ 公有云）
+    151612,         # HOSTPERL-AS-AP - HOSTPERL
 )
 # 大云 ASN：保留 UA 自报家门豁免——GEO/SEO 爬虫实证全在此（GPTBot/ChatGPT-User/
 # OAI-SearchBot 全 Azure、Amazonbot/PerplexityBot 全 AWS、AhrefsBot 主力 OVH、
