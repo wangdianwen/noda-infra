@@ -785,7 +785,12 @@ pipeline_test()
             log_info "Go 测试: $m"
             # -timeout 25m：nearbydata 真库轮随数据扩充泳道（#392-#396）增长，
             # CI 满载下 >默认 10m（#1468/#1473 两连 600.4s 超时实证），本地 6-8m
-            ( cd "$apps_dir/$m" && go build ./... && go test -timeout 25m ./... ) || return 1
+            # -parallel 8（#708：nearbydata 测试并行化——740 个无 Setenv/无缝写
+            # 测试已加 t.Parallel；Go 语义保证串行测试全部完成后才放行并行批次，
+            # 缝写入者天然先于并行读取者。上限 8 = PG max_connections 100 的
+            # 余量口径（每并发 DB 测试一个独立库 + pgxpool 默认连接），过高逼近
+            # 连接墙。串行挡板语义不变：任一测试红即整段红）
+            ( cd "$apps_dir/$m" && go build ./... && go test -timeout 25m -parallel 8 ./... ) || return 1
         done
         log_success "Go 测试全部通过"
         ;;
