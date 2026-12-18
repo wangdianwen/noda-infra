@@ -2621,10 +2621,7 @@ ORIGIN_DC_FILE = ORIGIN_GEO_DIR + "/dc-global.geo"   # build-dc-global-geo.py �
 ORIGIN_CONTAINER = "noda-static-prod"
 
 
-_LAST_ORIGIN_RELOAD = [0]              # reload 限频（配置解析在本机为分钟级，见判例）
-
-
-def render_origin_blacklist(bans, log):
+def render_origin_blacklist(bans, log, state):
     """黑名单镜像到源站 nginx geo include（变更才写 + reload 限频）。
 
     同一份 SAFETY 复核过的 bans 渲染 CIDR 条目——隧道侧 $remote_addr 只有
@@ -2666,10 +2663,10 @@ def render_origin_blacklist(bans, log):
             f.write(body)
         os.replace(ORIGIN_GEO_FILE + ".tmp", ORIGIN_GEO_FILE)
         now = int(time.time())
-        if now - _LAST_ORIGIN_RELOAD[0] < 300:
+        if now - (state.get("last_origin_reload") or 0) < 300:
             log("origin-geo: file updated, reload deferred (rate-limit 5m)")
             return
-        _LAST_ORIGIN_RELOAD[0] = now
+        state["last_origin_reload"] = now   # 落 state：cron 每分钟新进程，内存变量会归零
         subprocess.run(["docker", "exec", ORIGIN_CONTAINER,
                         "nginx", "-s", "reload"],
                        capture_output=True, text=True, timeout=120)
@@ -3024,7 +3021,7 @@ def main():
     state["unsynced"] = unsynced
     state["geo_guard"] = geo_guard
     state["rule_guard"] = rule_guard
-    render_origin_blacklist(bans, log)         # 源站镜像层（非 r4s 环境静默跳过）
+    render_origin_blacklist(bans, log, state)  # 源站镜像层（非 r4s 环境静默跳过）
     if not unsynced:
         state["persist_listed"] = persist_hits   # 全 zone 同步成功才记账，失败下轮重试
 
