@@ -5380,11 +5380,12 @@ _gate_lock_name()
 #     Jenkinsfile 标 ABORTED；交付由更新班承载）
 #   • 本班（编号大）发现更旧同层班 live（审批窗滞留/在途）→ 经 Jenkins API
 #     stop 旧班（旧班 post always 自行释放锁与登记，幂等安全）
-#   • 已进入 Deploy Prod 的旧班绝不 REST 中止（.deploying 标记保护）——中断
-#     prod 部署可能留半成品；其入口 lenient 扫描会自行了断或完成
-#   • lenient 语境（Deploy Prod，NODA_SUPERSEDE_MODE=lenient）：仅「更新班已
-#     SUCCESS」才让位——人类已批准的部署不被仅 live 的新班推翻，新班随后部署
-#     自然覆盖，终态仍是最新
+#   • 已进入 Deploy Prod 执行段的旧班绝不 REST 中止（.deploying 标记保护）——
+#     中断执行中部署可能留半成品；新班随后部署覆盖，终态仍是最新
+#   • 语境（2026-12-19 业主定「只发布一版最新代码」）：全语境 strict——同层更
+#     新班 live 即让位/被停，旧代码不再先发一版（2026-12-18 lenient 语境「仅
+#     更新班已 SUCCESS 才让位」随当日审批窗撤销失去依据，Jenkinsfile 不再导出；
+#     NODA_SUPERSEDE_MODE 保留为通用机制，默认 strict）
 # 状态目录（本机 Mac 全槽位共享，构建仅落本机 agent）：
 #   $HOME/.jenkins/noda-apps-state/<PRODUCT>/<BUILD>.<layer>.live|.deploying|.done
 #   .done 内容=终态结果（仅 SUCCESS 参与「已交付超越」判定）
@@ -5499,7 +5500,7 @@ _supersede_abort_older()
     : > "$f" 2>/dev/null || true
     dmark="$dir/${older}.${LAYER}.deploying"
     if [ -e "$dmark" ] && [ -n "$(find "$dmark" -mmin -60 2>/dev/null)" ]; then
-        log_info "newest-wins：旧班 #${older} 已进入 Deploy Prod（.deploying 新鲜），不中止——待其入口 lenient 扫描自行了断或完成"
+        log_info "newest-wins：旧班 #${older} 已进入 Deploy Prod 执行段（.deploying 新鲜），不中止——执行中部署不可断；其让位只发生在等锁窗口（strict 钩子自查），或完成后由本班覆盖"
         return 0
     fi
     if ! _supersede_resolve_auth; then
@@ -5529,8 +5530,9 @@ pipeline_supersede_register()
     : > "${dir}/${BUILD_NUMBER}.${layer}.live" 2>/dev/null || true
 }
 
-# 标记本班进入 Deploy Prod（入口调用；此后更旧班不会被我 REST 中止——保护
-# 半成品；我自身也不该再被仅 live 的更新班推翻，见 lenient 扫描语义）
+# 标记本班进入 Deploy Prod 实际执行段（资源门禁后、动手前调用）：此后更新班
+# 不会对我 REST 中止——保护执行中部署免留半成品；等锁窗口不在此保护内
+#（strict 钩子每 5s 自查让位，让位只发生在等锁窗口，绝不断在执行中）
 pipeline_supersede_mark_deploying()
 {
     local product="${PRODUCT:-}" layer="${LAYER:-}" dir

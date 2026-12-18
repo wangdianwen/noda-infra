@@ -516,6 +516,111 @@ else
 fi
 chflags nouchg "${WS42}-realerr/sub/inner.txt" 2>/dev/null; rm -rf "${WS42}-realerr"
 
+# -------------------------------------------
+# newest-wins strict 语境（2026-12-19 业主定「只发布一版最新代码」）
+# lenient 撤销回归：同层更新班 live 即让位，不等其交付；api↔static 不互斥；
+# .deploying 保护窗收窄到执行段（Jenkinsfile 侧 needle）。
+# 行为用例用假 curl 桩探活（不碰真 Jenkins），HOME 重定向到临时 state 目录，
+# 哨兵文件用 903xxx 假班号避免撞真班 /tmp 标记。
+# -------------------------------------------
+echo "[Needle] newest-wins strict 静态守卫"
+need "Jenkinsfile.apps 不再导出 lenient（审批窗时代语义防回潮）" "! grep -q 'NODA_SUPERSEDE_MODE=lenient' $JENKINSFILE_APPS"
+need "Deploy Prod 入口显式 strict（默认值之上的自文档化）" "grep -q 'NODA_SUPERSEDE_MODE=strict' $JENKINSFILE_APPS"
+need ".deploying 标记在资源门禁之后才写（保护窗只覆盖执行段）" "grep -A8 'pipeline_resource_gate' $JENKINSFILE_APPS | grep -q 'pipeline_supersede_mark_deploying'"
+
+echo "[Case S] newest-wins 扫描：strict 让位语义"
+SUP_HOME="$TMP/sup-home"
+SUP_BUILDING="$TMP/sup-building.list"   # 假 Jenkins 判活的班号列表
+export SUP_BUILDING
+SUP_STATE="$SUP_HOME/.jenkins/noda-apps-state/nearby"
+mkdir -p "$SUP_HOME/bin" "$SUP_STATE"
+cat > "$SUP_HOME/bin/curl" <<'EOF'
+#!/bin/bash
+# supersede 测试假 curl：只应答 building 探活；stop POST 不会发生
+#（fixture 无凭据，_supersede_resolve_auth 失败先于 POST）
+url=""
+for a in "$@"; do case "$a" in http*) url="$a";; esac; done
+case "$url" in
+  *"/api/json?tree=building"*)
+    n=$(printf '%s' "$url" | sed -n 's#.*/job/noda-apps/\([0-9]*\)/api.*#\1#p')
+    if [ -n "$n" ] && grep -qx "$n" "$SUP_BUILDING" 2>/dev/null; then
+      printf '{"building":true}'
+    else
+      printf '{"building":false}'
+    fi ;;
+  *) echo "fake curl: 拒绝未预期的调用: $*" >&2; exit 127 ;;
+esac
+EOF
+chmod +x "$SUP_HOME/bin/curl"
+
+reset_sup()
+{
+    : > "$SUP_BUILDING"
+    rm -rf "$SUP_STATE"
+    mkdir -p "$SUP_STATE"
+}
+
+# S1 strict 回归核心：同层更新班 live（未交付）→ 让位 rc=2 + 哨兵带超越班号
+reset_sup
+printf '903002\n' > "$SUP_BUILDING"
+printf '903002.api.live' > "$SUP_STATE/903002.api.live"
+run_case '
+export HOME='"$SUP_HOME"'
+export PATH='"$SUP_HOME"'/bin:$PATH
+export BUILD_NUMBER=903001 PRODUCT=nearby LAYER=api
+rm -f /tmp/noda-superseded-903001.flag
+pipeline_supersede_scan
+exit $?
+'
+expect_rc "S1 strict：同层更新班 live 未交付 → 让位 rc=2（不等交付）" "$?" 2
+expect_eq "S1 哨兵写超越班号" "$(cat /tmp/noda-superseded-903001.flag 2>/dev/null)" "903002"
+rm -f /tmp/noda-superseded-903001.flag
+
+# S2 跨层不互斥：更新班是 static、本班 api → 各发布各的产物，不让位
+reset_sup
+printf '903102\n' > "$SUP_BUILDING"
+printf '903102.static.live' > "$SUP_STATE/903102.static.live"
+run_case '
+export HOME='"$SUP_HOME"'
+export PATH='"$SUP_HOME"'/bin:$PATH
+export BUILD_NUMBER=903101 PRODUCT=nearby LAYER=api
+rm -f /tmp/noda-superseded-903101.flag
+pipeline_supersede_scan
+exit $?
+'
+expect_rc "S2 跨层（api vs static）不互斥 → rc=0 并行照旧" "$?" 0
+expect_eq "S2 无让位哨兵" "$(cat /tmp/noda-superseded-903101.flag 2>/dev/null)" ""
+
+# S3 已交付超越：更新班 .done=SUCCESS → 让位（任何语境都让）
+reset_sup
+printf 'SUCCESS' > "$SUP_STATE/903202.api.done"
+run_case '
+export HOME='"$SUP_HOME"'
+export PATH='"$SUP_HOME"'/bin:$PATH
+export BUILD_NUMBER=903201 PRODUCT=nearby LAYER=api
+rm -f /tmp/noda-superseded-903201.flag
+pipeline_supersede_scan
+exit $?
+'
+expect_rc "S3 更新班已 SUCCESS 交付 → 让位 rc=2" "$?" 2
+rm -f /tmp/noda-superseded-903201.flag
+
+# S4 本班即最新：更旧同层班 live → 不让位（主动中止旧班走凭据路径，
+# fixture 无凭据降级跳过，rc 保持 0）
+reset_sup
+printf '903300\n' > "$SUP_BUILDING"
+printf '903300.api.live' > "$SUP_STATE/903300.api.live"
+run_case '
+export HOME='"$SUP_HOME"'
+export PATH='"$SUP_HOME"'/bin:$PATH
+export BUILD_NUMBER=903301 PRODUCT=nearby LAYER=api
+rm -f /tmp/noda-superseded-903301.flag
+pipeline_supersede_scan
+exit $?
+'
+expect_rc "S4 本班即最新（更旧班 live）→ rc=0 继续交付" "$?" 0
+rm -f /tmp/noda-superseded-903301.flag
+
 echo "=== 结果: ${PASS} passed, ${FAIL} failed ==="
 if [ "${FAIL}" -gt 0 ]; then
     exit 1

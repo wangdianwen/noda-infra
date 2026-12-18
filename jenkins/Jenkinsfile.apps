@@ -370,21 +370,28 @@ pipeline {
                                 export SSH_KEY_FILE
                                 export DEPLOY_TARGET=r4s
                                 export GIT_SSH_COMMAND="ssh -i ${NODA_APPS_GIT_KEY} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
-                                # newest-wins lenient 语境（2026-12-18 #1970/#1971 判例）：人类已
-                                # 批准的部署不被仅 live 的新班推翻——仅「更新同层班已 SUCCESS」
-                                # 才让位（再部署只会回退覆盖最新交付）；新班随后部署自然覆盖，
-                                # 终态仍是最新。本步起写 .deploying 标记：更旧班不会把我 REST
-                                # 中止到半途。lenient 同时作用于下方门禁重取的等待钩子
-                                export NODA_SUPERSEDE_MODE=lenient
+                                # newest-wins strict 语境（2026-12-19 业主定「只发布一版最新代码」）：
+                                # lenient（2026-12-18 #1970/#1971：人类已批准的部署不被仅 live 新班
+                                # 推翻）随同日审批窗撤销（e85ce3a）失去存在依据——发版门口本班若
+                                # 已有同层更新班 live/已交付，说明本班代码已非最新：先发旧版再被
+                                # 新版覆盖一次只会多付一轮发版、还让旧代码短暂上线。入口扫描
+                                # strict 让位（更新班 live 或已 SUCCESS 交付都让），交付由更新班
+                                # 承载；等锁窗口（下方门禁重取/部署锁）由 NODA_LOCK_WAIT_HOOK
+                                # 每 5s 复查同语义。api↔static 不同层不互斥（发布物不同：共享
+                                # Go 容器 vs 产品桶），并行照旧
+                                export NODA_SUPERSEDE_MODE=strict
                                 pre_rc=0; pipeline_supersede_scan || pre_rc=$?
                                 [ "$pre_rc" -ne 2 ] || exit 2
-                                pipeline_supersede_mark_deploying
-                                # 审批窗口已释放队列锁——部署前重新获取（与其他构建的部署串行；
-                                # 本构建已持锁时幂等跳过）
+                                # 审批窗已撤，队列锁此时应在本班手里——幂等重取（与其他构建的
+                                # 部署串行）
                                 pipeline_queue_gate "$PRODUCT" "$LAYER"
-                                # 资源门禁复检：审批窗口最长 6h，Build 时的健康资源到批准时可能
-                                # 已被其他负载（百度上传/周清窗口/多班并发）耗尽——部署重活前再看一眼
+                                # 资源门禁复检：Build 时的健康资源到部署时可能已被其他负载
+                                #（百度上传/周清窗口/多班并发）耗尽——部署重活前再看一眼
                                 pipeline_resource_gate
+                                # .deploying 尽量晚写：标记=更新班不会对我 REST 中止的保护窗。
+                                # strict 语境下等锁窗口应保持可让位（钩子自查），保护窗只需覆盖
+                                # 实际执行段——中断执行中部署才有半成品险，等锁中让位零成本
+                                pipeline_supersede_mark_deploying
                                 if [ "${LAYER}" != "static" ]; then
                                     pipeline_deploy_prod "$GIT_SHA"
                                 fi
