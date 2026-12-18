@@ -51,6 +51,10 @@ pipeline {
         // install 也只要 ~6s，而删除本身就要 ~8s。lockfile 漂移由构建段常跑
         // 的 pnpm install --frozen-lockfile 兜住。
         SKIP_NODE_MODULES_CLEANUP = '1'
+        // newest-wins 同层超越守卫（2026-12-18 #1970/#1971 判例，业主拍板）：
+        // acquire_deploy_lock 等锁循环每 5s 调用该钩子（pipeline-stages.sh 定义），
+        // 发现本班被同层更新班次超越即让位（rc=2 → ABORTED）。语义详见守卫函数注释。
+        NODA_LOCK_WAIT_HOOK = 'pipeline_supersede_scan'
     }
 
     // 并行化：无 disableConcurrentBuilds——项目已按维度隔离，
@@ -103,6 +107,33 @@ pipeline {
                     // 描述用纯文本：列表 widget 对 HTML 转义，<b> 会原样露出（2026-12-15）
                     currentBuild.description = "产品 ${params.PRODUCT} · 层 ${params.LAYER}（api=后端 / static=前端 / all=一起） · 模式 ${params.DEPLOY_MODE}"
                 }
+                // ⓪½ newest-wins 守卫（2026-12-18 #1970/#1971 判例，业主拍板）：
+                //    注册本班 live 标记 + 入口扫描——被同层更新班次超越（live/已
+                //    SUCCESS）即让位 ABORTED（哨兵文件带超越班号）；发现更旧同层班
+                //    在途（审批窗滞留等）即 API stop 之。锁等待期间的持续复查由
+                //    NODA_LOCK_WAIT_HOOK 钩子在门禁等锁循环内自动进行（5s 一查）。
+                //    SKIP_LOAD_SECRETS=1：守卫无 Doppler 依赖，提前到卫生步骤前，
+                //    被超越的班在最早期就让位退出
+                script {
+                    try {
+                        sh '''
+                            export SKIP_LOAD_SECRETS=1
+                            source scripts/lib/log.sh
+                            source scripts/pipeline-stages.sh
+                            pipeline_supersede_register
+                            gate_rc=0
+                            pipeline_supersede_scan || gate_rc=$?
+                            exit "$gate_rc"
+                        '''
+                    } catch (Exception e) {
+                        def sup = sh(script: "cat /tmp/noda-superseded-${env.BUILD_NUMBER}.flag 2>/dev/null || true", returnStdout: true).trim()
+                        if (sup) {
+                            currentBuild.result = 'ABORTED'
+                            error("⛔ newest-wins 让位：本班已被同层更新班次 #${sup} 超越，交付由 #${sup} 承载（设计内中止，非故障）")
+                        }
+                        error(e.message ?: e.toString())
+                    }
+                }
                 // ⓪ Workspace 卫生（2026-11-08）：4 槽位轮换 + node_modules 常驻设计下，
                 //    构建产物会在槽位里跨班累积（实测 4 槽堆到 98G：各产品 .next/out、
                 //    e2e 报告、ws 内 docker/volumes/static-stg 桶镜像）。此步只删可
@@ -122,6 +153,8 @@ pipeline {
                 // ① 队列门禁：同产品后触发构建在此等待（不开始实际构建），
                 //    先到者完成后自动接棒；normal 模式审批前会主动释放
                 //    （原独立 Queue Gate / Build Info / Pre-flight stage 收敛至此）
+                //    newest-wins 钩子 REST 中止旧班的凭据由钩子自取（scripts/jenkins/
+                //    config/jenkins-admin.env 主机路径模式，同 BACKUP_HOST_DIR）
                 withCredentials([sshUserPrivateKey(credentialsId: 'r4s-ssh-key', keyFileVariable: 'SSH_KEY_FILE')]) {
                     sh '''
                         source scripts/lib/log.sh
@@ -300,22 +333,38 @@ pipeline {
                         expression { params.LAYER != 'static' && params.DEPLOY_MODE == 'normal' }
                     }
                     steps {
-                        withCredentials([
-                            sshUserPrivateKey(credentialsId: 'r4s-ssh-key', keyFileVariable: 'SSH_KEY_FILE'),
-                            // prd_pre 专用 token：主 token 只授权 prd，读 prd_pre 会拿到空导出
-                            // （曾致 preprod 容器继承 prd 的 live key）
-                            string(credentialsId: 'doppler-service-token-preprod', variable: 'DOPPLER_TOKEN_PREPROD')
-                        ]) {
-                            sh '''
-                                source scripts/lib/log.sh
-                                source scripts/pipeline-stages.sh
-                                export LAYER_FILTER="${LAYER}"
-                                export PRODUCT_FILTER="${PRODUCT}"
-                                export SSH_KEY_FILE
-                                export DEPLOY_TARGET=local
-                                pipeline_deploy_preprod "$GIT_SHA"
-                                pipeline_health_check_preprod
-                            '''
+                        script {
+                            try {
+                                withCredentials([
+                                    sshUserPrivateKey(credentialsId: 'r4s-ssh-key', keyFileVariable: 'SSH_KEY_FILE'),
+                                    // prd_pre 专用 token：主 token 只授权 prd，读 prd_pre 会拿到空导出
+                                    // （曾致 preprod 容器继承 prd 的 live key）
+                                    string(credentialsId: 'doppler-service-token-preprod', variable: 'DOPPLER_TOKEN_PREPROD')
+                                ]) {
+                                    sh '''
+                                        source scripts/lib/log.sh
+                                        source scripts/pipeline-stages.sh
+                                        export LAYER_FILTER="${LAYER}"
+                                        export PRODUCT_FILTER="${PRODUCT}"
+                                        export SSH_KEY_FILE
+                                        export DEPLOY_TARGET=local
+                                        # newest-wins strict 扫描（2026-12-18 #1970/#1971 判例）：
+                                        # 被同层更新班超越（live/已 SUCCESS）即让位 exit 2 → 外层
+                                        # catch 标 ABORTED；更旧同层班在途（审批窗滞留）即 stop
+                                        pre_rc=0; pipeline_supersede_scan || pre_rc=$?
+                                        [ "$pre_rc" -ne 2 ] || exit 2
+                                        pipeline_deploy_preprod "$GIT_SHA"
+                                        pipeline_health_check_preprod
+                                    '''
+                                }
+                            } catch (Exception e) {
+                                def sup = sh(script: "cat /tmp/noda-superseded-${env.BUILD_NUMBER}.flag 2>/dev/null || true", returnStdout: true).trim()
+                                if (sup) {
+                                    currentBuild.result = 'ABORTED'
+                                    error("⛔ newest-wins 让位：本班已被同层更新班次 #${sup} 超越，交付由 #${sup} 承载（设计内中止，非故障）")
+                                }
+                                error(e.message ?: e.toString())
+                            }
                         }
                     }
                 }
@@ -324,30 +373,46 @@ pipeline {
                         expression { params.LAYER != 'api' && params.DEPLOY_MODE == 'normal' }
                     }
                     steps {
-                        withCredentials([sshUserPrivateKey(credentialsId: 'r4s-ssh-key', keyFileVariable: 'SSH_KEY_FILE')]) {
-                            sh '''
-                                source scripts/lib/log.sh
-                                source scripts/pipeline-stages.sh
-                                export PRODUCT_FILTER="${PRODUCT}"
-                                export SSH_KEY_FILE
-                                # stg 桶（noda-static-stg）= preprod 验证环境；
-                                # 发布后探活 *-preprod 公网链路，作为人工验证的前置关口。
-                                # 函数级重试 1 次（build #60/#62 实证：构建高负载下本机
-                                # seaweedfs-stg 会崩溃循环，函数内重试窗口可能全撞死墙）
-                                pub_ok=0
-                                for pub_attempt in 1 2; do
-                                    if pipeline_publish_product "$PRODUCT" "stg"; then
-                                        pub_ok=1
-                                        break
-                                    fi
-                                    if [ "$pub_attempt" = "1" ]; then
-                                        echo "⚠️ stg 发布第 1 次失败（stg S3 抖动?），30s 后整体重试..."
-                                        sleep 30
-                                    fi
-                                done
-                                [ "$pub_ok" = "1" ] || { echo "❌ stg 发布重试后仍失败"; exit 1; }
-                                pipeline_verify_static_preprod "$PRODUCT"
-                            '''
+                        script {
+                            try {
+                                withCredentials([
+                                    sshUserPrivateKey(credentialsId: 'r4s-ssh-key', keyFileVariable: 'SSH_KEY_FILE')
+                                ]) {
+                                    sh '''
+                                        source scripts/lib/log.sh
+                                        source scripts/pipeline-stages.sh
+                                        export PRODUCT_FILTER="${PRODUCT}"
+                                        export SSH_KEY_FILE
+                                        # newest-wins strict 扫描（同 Pre-prod 容器臂）
+                                        pre_rc=0; pipeline_supersede_scan || pre_rc=$?
+                                        [ "$pre_rc" -ne 2 ] || exit 2
+                                        # stg 桶（noda-static-stg）= preprod 验证环境；
+                                        # 发布后探活 *-preprod 公网链路，作为人工验证的前置关口。
+                                        # 函数级重试 1 次（build #60/#62 实证：构建高负载下本机
+                                        # seaweedfs-stg 会崩溃循环，函数内重试窗口可能全撞死墙）
+                                        pub_ok=0
+                                        for pub_attempt in 1 2; do
+                                            if pipeline_publish_product "$PRODUCT" "stg"; then
+                                                pub_ok=1
+                                                break
+                                            fi
+                                            if [ "$pub_attempt" = "1" ]; then
+                                                echo "⚠️ stg 发布第 1 次失败（stg S3 抖动?），30s 后整体重试..."
+                                                sleep 30
+                                            fi
+                                        done
+                                        [ "$pub_ok" = "1" ] || { echo "❌ stg 发布重试后仍失败"; exit 1; }
+                                        pipeline_verify_static_preprod "$PRODUCT"
+                                    '''
+                                }
+                            } catch (Exception e) {
+                                def sup = sh(script: "cat /tmp/noda-superseded-${env.BUILD_NUMBER}.flag 2>/dev/null || true", returnStdout: true).trim()
+                                if (sup) {
+                                    currentBuild.result = 'ABORTED'
+                                    error("⛔ newest-wins 让位：本班已被同层更新班次 #${sup} 超越，交付由 #${sup} 承载（设计内中止，非故障）")
+                                }
+                                error(e.message ?: e.toString())
+                            }
                         }
                     }
                 }
@@ -495,35 +560,55 @@ pipeline {
                 timeout(time: 60, unit: 'MINUTES')
             }
             steps {
-                withCredentials([
-                    sshUserPrivateKey(credentialsId: 'r4s-ssh-key', keyFileVariable: 'SSH_KEY_FILE'),
-                    // 新鲜度门禁用：pipeline_check_freshness 部署前 ls-remote origin/main，
-                    // 防过期构建回退覆盖（2026-10-03 #517/#518 撞车形态）
-                    sshUserPrivateKey(credentialsId: 'noda-apps-git-credentials', keyFileVariable: 'NODA_APPS_GIT_KEY')
-                ]) {
-                    sh '''
-                        source scripts/lib/log.sh
-                        source scripts/pipeline-stages.sh
-                        export LAYER_FILTER="${LAYER}"
-                        export PRODUCT_FILTER="${PRODUCT}"
-                        export SSH_KEY_FILE
-                        export DEPLOY_TARGET=r4s
-                        export GIT_SSH_COMMAND="ssh -i ${NODA_APPS_GIT_KEY} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
-                        # 审批窗口已释放队列锁——部署前重新获取（与其他构建的部署串行；
-                        # 本构建已持锁时幂等跳过）
-                        pipeline_queue_gate "$PRODUCT" "$LAYER"
-                        # 资源门禁复检：审批窗口最长 6h，Build 时的健康资源到批准时可能
-                        # 已被其他负载（百度上传/周清窗口/多班并发）耗尽——部署重活前再看一眼
-                        pipeline_resource_gate
-                        if [ "${LAYER}" != "static" ]; then
-                            pipeline_deploy_prod "$GIT_SHA"
-                        fi
-                        if [ "${LAYER}" != "api" ]; then
-                            pipeline_publish_product "$PRODUCT" "prod"
-                        fi
-                        # 产品维度 E2E：公网链路（Cloudflare → 边缘 → 桶/Go API）
-                        pipeline_verify_product "$PRODUCT"
-                    '''
+                script {
+                    try {
+                        withCredentials([
+                            sshUserPrivateKey(credentialsId: 'r4s-ssh-key', keyFileVariable: 'SSH_KEY_FILE'),
+                            // 新鲜度门禁用：pipeline_check_freshness 部署前 ls-remote origin/main，
+                            // 防过期构建回退覆盖（2026-10-03 #517/#518 撞车形态）
+                            sshUserPrivateKey(credentialsId: 'noda-apps-git-credentials', keyFileVariable: 'NODA_APPS_GIT_KEY')
+                        ]) {
+                            sh '''
+                                source scripts/lib/log.sh
+                                source scripts/pipeline-stages.sh
+                                export LAYER_FILTER="${LAYER}"
+                                export PRODUCT_FILTER="${PRODUCT}"
+                                export SSH_KEY_FILE
+                                export DEPLOY_TARGET=r4s
+                                export GIT_SSH_COMMAND="ssh -i ${NODA_APPS_GIT_KEY} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+                                # newest-wins lenient 语境（2026-12-18 #1970/#1971 判例）：人类已
+                                # 批准的部署不被仅 live 的新班推翻——仅「更新同层班已 SUCCESS」
+                                # 才让位（再部署只会回退覆盖最新交付）；新班随后部署自然覆盖，
+                                # 终态仍是最新。本步起写 .deploying 标记：更旧班不会把我 REST
+                                # 中止到半途。lenient 同时作用于下方门禁重取的等待钩子
+                                export NODA_SUPERSEDE_MODE=lenient
+                                pre_rc=0; pipeline_supersede_scan || pre_rc=$?
+                                [ "$pre_rc" -ne 2 ] || exit 2
+                                pipeline_supersede_mark_deploying
+                                # 审批窗口已释放队列锁——部署前重新获取（与其他构建的部署串行；
+                                # 本构建已持锁时幂等跳过）
+                                pipeline_queue_gate "$PRODUCT" "$LAYER"
+                                # 资源门禁复检：审批窗口最长 6h，Build 时的健康资源到批准时可能
+                                # 已被其他负载（百度上传/周清窗口/多班并发）耗尽——部署重活前再看一眼
+                                pipeline_resource_gate
+                                if [ "${LAYER}" != "static" ]; then
+                                    pipeline_deploy_prod "$GIT_SHA"
+                                fi
+                                if [ "${LAYER}" != "api" ]; then
+                                    pipeline_publish_product "$PRODUCT" "prod"
+                                fi
+                                # 产品维度 E2E：公网链路（Cloudflare → 边缘 → 桶/Go API）
+                                pipeline_verify_product "$PRODUCT"
+                            '''
+                        }
+                    } catch (Exception e) {
+                        def sup = sh(script: "cat /tmp/noda-superseded-${env.BUILD_NUMBER}.flag 2>/dev/null || true", returnStdout: true).trim()
+                        if (sup) {
+                            currentBuild.result = 'ABORTED'
+                            error("⛔ newest-wins 让位：本班已被同层更新班次 #${sup} 超越交付，让位中止（设计内，非故障）")
+                        }
+                        error(e.message ?: e.toString())
+                    }
                 }
                 script {
                     try {
@@ -557,6 +642,20 @@ pipeline {
 
     post {
         always {
+            script {
+                // newest-wins 收尾先行（2026-12-18）：done 标记落终态 + 清本班
+                // live/deploying 标记与让位哨兵。独立步 + SKIP_LOAD_SECRETS=1——
+                // 守卫收尾无 Doppler 依赖，不随 secrets 加载失败而跳过（殭尸 live
+                // 标记残留会让后续班误判被超越）
+                withEnv(["SUPERSEDE_RESULT=${currentBuild.currentResult}"]) {
+                    sh '''
+                        export SKIP_LOAD_SECRETS=1
+                        source scripts/lib/log.sh
+                        source scripts/pipeline-stages.sh
+                        pipeline_supersede_finalize
+                    '''
+                }
+            }
             script {
                 withCredentials([sshUserPrivateKey(credentialsId: 'r4s-ssh-key', keyFileVariable: 'SSH_KEY_FILE')]) {
                     sh '''

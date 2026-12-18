@@ -316,6 +316,7 @@ acquire_deploy_lock()
     # 30 分钟陈旧自愈保留为 Jenkins API 不可达时的最后兜底。
     local elapsed=0 owner owner_url="${BUILD_URL:-}"
     local hb_wait="${NODA_LOCK_HEARTBEAT_SEC:-30}"
+    local hook_rc=0
     while [ $elapsed -lt $max_wait ]; do
         if remote_exec "mkdir $lock_file 2>/dev/null || exit 1; echo '${owner_url:-noda-local}' > $lock_file/owner 2>/dev/null; true"; then
             log_success "部署锁获取成功 [$lock_name]"
@@ -359,6 +360,19 @@ acquire_deploy_lock()
         # 模式移植自 batch-release.sh 的 beat 三件套（用户硬要求：等待必须可见）
         if [ "${hb_wait}" -gt 0 ] && [ $((elapsed % hb_wait)) -eq 0 ]; then
             log_info "⏳ 部署锁 [$lock_name] 等待中 | 已等 ${elapsed}s/上限 ${max_wait}s | 持有者 ${owner:-未知}"
+        fi
+        # 超越守卫钩子（2026-12-18 #1970/#1971 判例，业主拍板 newest-wins）：
+        # 等锁期间每轮调用 NODA_LOCK_WAIT_HOOK（noda-apps 管线注入的函数名），
+        # 发现本班已被同层更新班次超越即返回 2 → 本构建主动让位。返回 2 与
+        # 超时 1 区分，pipeline_queue_gate 按语义分流。钩子未设置/未定义时
+        # 零影响（本函数被 infra/rollback/batch 等共用，均不注入钩子）。
+        if [ -n "${NODA_LOCK_WAIT_HOOK:-}" ] && type "$NODA_LOCK_WAIT_HOOK" >/dev/null 2>&1; then
+            hook_rc=0
+            "$NODA_LOCK_WAIT_HOOK" || hook_rc=$?
+            if [ "$hook_rc" -eq 2 ]; then
+                log_warn "部署锁 [$lock_name] 等待中止：本构建已被同层更新班次超越（newest-wins 让位）"
+                return 2
+            fi
         fi
         sleep 5
         elapsed=$((elapsed + 5))

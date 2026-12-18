@@ -5249,6 +5249,248 @@ _gate_lock_name()
     esac
 }
 
+# ============================================
+# Newest-wins 同层超越守卫（2026-12-18 业主拍板；#1970/#1971 判例）
+# ============================================
+# 语义：同产品层重叠（同层互斥，api↔static 允许并行，all 与任意层重叠——与
+# 触发端 1.5 防堆班同口径）的班次，**编号大者胜**：
+#   • 本班（编号小）发现更新同层班 live 或已 SUCCESS → 主动让位（rc=2 →
+#     Jenkinsfile 标 ABORTED；交付由更新班承载）
+#   • 本班（编号大）发现更旧同层班 live（审批窗滞留/在途）→ 经 Jenkins API
+#     stop 旧班（旧班 post always 自行释放锁与登记，幂等安全）
+#   • 已进入 Deploy Prod 的旧班绝不 REST 中止（.deploying 标记保护）——中断
+#     prod 部署可能留半成品；其入口 lenient 扫描会自行了断或完成
+#   • lenient 语境（Deploy Prod，NODA_SUPERSEDE_MODE=lenient）：仅「更新班已
+#     SUCCESS」才让位——人类已批准的部署不被仅 live 的新班推翻，新班随后部署
+#     自然覆盖，终态仍是最新
+# 状态目录（本机 Mac 全槽位共享，构建仅落本机 agent）：
+#   $HOME/.jenkins/noda-apps-state/<PRODUCT>/<BUILD>.<layer>.live|.deploying|.done
+#   .done 内容=终态结果（仅 SUCCESS 参与「已交付超越」判定）
+# live 判定：Jenkins API building=true（匿名读，同 _lock_owner_dead 口径）；
+#   API 不可达回退 mtime<8h（覆盖 6h 审批窗 + Build/Test 余量）；API 判死即剔
+#   除殭尸标记（硬杀班自愈）。48h 以上标记扫描时顺手清扫。
+# 环境依赖：BUILD_NUMBER / PRODUCT / LAYER（Jenkins params 自动注入为 env）；
+#   REST 中止凭据由 _supersede_resolve_auth 解析（可选注入 NODA_JENKINS_ADMIN_
+#   TOKEN，或回退主机路径 scripts/jenkins/config/jenkins-admin.env）——缺失时
+#   降级为跳过主动中止、仅保留让位路径。无产品/层上下文的其他调用方零影响。
+_supersede_state_dir()
+{
+    printf '%s/.jenkins/noda-apps-state/%s' "${HOME}" "$1"
+}
+
+# 层重叠判定：同层 / 任一方为 all（与触发端防堆班同口径）
+_supersede_layer_overlap()
+{
+    local a="$1" b="$2"
+    [ "$a" = "$b" ] || [ "$a" = "all" ] || [ "$b" = "all" ]
+}
+
+# Jenkins API 探活单班：0=building / 1=已结束 / 2=不可达或响应异常
+_supersede_build_live()
+{
+    local n="$1" st
+    st=$(curl -sf --connect-timeout 3 --max-time 8 \
+        "http://localhost:8080/job/noda-apps/${n}/api/json?tree=building" 2>/dev/null |
+        grep -o '"building":[a-z]*' | head -n 1 || true)
+    if [ "$st" = '"building":true' ]; then return 0; fi
+    if [ "$st" = '"building":false' ]; then return 1; fi
+    return 2
+}
+
+# live 标记活性复核：API 判活=0；判死顺手剔殭尸标记返回 1；
+# API 不可达回退 mtime<8h（返回值即活性）
+_supersede_marker_active()
+{
+    local f="$1" n
+    n=$(basename "$f" | cut -d. -f1)
+    _supersede_build_live "$n"
+    case $? in
+        0) return 0 ;;
+        1) rm -f "$f" 2>/dev/null || true; return 1 ;;
+        *) [ -n "$(find "$f" -mmin -480 2>/dev/null)" ] ;;
+    esac
+}
+
+# 让位动作：写哨兵文件（供 Jenkinsfile catch 读取班号并标 ABORTED）
+_supersede_yield()
+{
+    local sup="$1" basis="$2"
+    local flag="/tmp/noda-superseded-${BUILD_NUMBER:-0}.flag"
+    printf '%s' "$sup" > "$flag" 2>/dev/null || true
+    log_warn "⛔ newest-wins：本班 #${BUILD_NUMBER:-?} 已被同层更新班次 #${sup} 超越（${basis}），主动让位中止——交付由 #${sup} 承载"
+}
+
+# REST 认证解析（供 _supersede_abort_older）：
+#   ① NODA_JENKINS_ADMIN_TOKEN（可选注入，API token 免 crumb，最省事）
+#   ② 回退：主机路径读 scripts/jenkins/config/jenkins-admin.env（与本仓库
+#     trigger-and-approve.sh / BACKUP_HOST_DIR 的主机路径模式同款；gitignored
+#     + 600 权限）——密码 basic-auth 的 POST 必须带 crumb+session cookie（同一
+#     curl jar），与触发脚本三坑判例一致
+# 输出：设全局 _SUP_AUTH/_SUP_CRUMB/_SUP_COOKIE 供单次调用；无凭据时置空
+# （调用方据此降级跳过主动中止）
+_supersede_resolve_auth()
+{
+    _SUP_AUTH=""; _SUP_CRUMB=""; _SUP_COOKIE=()
+    if [ -n "${NODA_JENKINS_ADMIN_TOKEN:-}" ]; then
+        _SUP_AUTH="admin:${NODA_JENKINS_ADMIN_TOKEN}"
+        return 0
+    fi
+    local env_file="${SUPERSEDE_ADMIN_ENV:-${HOME}/Project/noda-infra/scripts/jenkins/config/jenkins-admin.env}"
+    [ -r "$env_file" ] || return 1
+    # shellcheck disable=SC1090
+    . "$env_file"
+    if [ -z "${JENKINS_ADMIN_USER:-}" ] || [ -z "${JENKINS_ADMIN_PASSWORD:-}" ]; then
+        return 1
+    fi
+    local jar crumb_json
+    jar=$(mktemp /tmp/noda-supersede.XXXXXX) && mv "$jar" "${jar}.jar" && jar="${jar}.jar"
+    crumb_json=$(curl -sf --connect-timeout 3 --max-time 8 -c "$jar" \
+        -u "${JENKINS_ADMIN_USER}:${JENKINS_ADMIN_PASSWORD}" \
+        'http://localhost:8080/crumbIssuer/api/json' 2>/dev/null || true)
+    if [ -z "$crumb_json" ]; then
+        rm -f "$jar"
+        return 1
+    fi
+    local crumb_field crumb_val
+    crumb_field=$(printf '%s' "$crumb_json" | python3 -c 'import sys,json;print(json.load(sys.stdin)["crumbRequestField"])' 2>/dev/null || true)
+    crumb_val=$(printf '%s' "$crumb_json" | python3 -c 'import sys,json;print(json.load(sys.stdin)["crumb"])' 2>/dev/null || true)
+    if [ -z "$crumb_field" ] || [ -z "$crumb_val" ]; then
+        rm -f "$jar"
+        return 1
+    fi
+    _SUP_AUTH="${JENKINS_ADMIN_USER}:${JENKINS_ADMIN_PASSWORD}"
+    _SUP_CRUMB="-H ${crumb_field}:${crumb_val}"
+    _SUP_COOKIE=(-b "$jar")
+    # jar 留给本次 POST 用，POST 后由调用方经 _SUP_COOKIE 引用；注册一次性清理
+    _SUP_JAR="$jar"
+    return 0
+}
+
+# 主动中止更旧同层班（一次性标记防 5s 轮询重复 POST；.deploying 保护；
+# 凭据缺失降级跳过；失败回滚一次性标记下轮重试）
+_supersede_abort_older()
+{
+    local older="$1" dir f dmark code
+    dir=$(_supersede_state_dir "${PRODUCT:-}")
+    f="$dir/${older}.${LAYER}.aborted-by-${BUILD_NUMBER:-0}"
+    if [ -e "$f" ]; then return 0; fi
+    : > "$f" 2>/dev/null || true
+    dmark="$dir/${older}.${LAYER}.deploying"
+    if [ -e "$dmark" ] && [ -n "$(find "$dmark" -mmin -60 2>/dev/null)" ]; then
+        log_info "newest-wins：旧班 #${older} 已进入 Deploy Prod（.deploying 新鲜），不中止——待其入口 lenient 扫描自行了断或完成"
+        return 0
+    fi
+    if ! _supersede_resolve_auth; then
+        log_warn "newest-wins：旧班 #${older} 同层在途，但无可用凭据（token 未注入且 ${SUPERSEDE_ADMIN_ENV:-$HOME/Project/noda-infra/scripts/jenkins/config/jenkins-admin.env} 不可读），跳过主动中止"
+        return 0
+    fi
+    code=$(curl -s -o /dev/null -w '%{http_code}' -m 10 \
+        "${_SUP_COOKIE[@]}" -u "$_SUP_AUTH" ${_SUP_CRUMB:+$_SUP_CRUMB} -X POST \
+        "http://localhost:8080/job/noda-apps/${older}/stop" 2>/dev/null || echo 000)
+    [ -n "${_SUP_JAR:-}" ] && rm -f "$_SUP_JAR"
+    if [ "$code" = "302" ] || [ "$code" = "200" ] || [ "$code" = "409" ]; then
+        log_warn "✂️ newest-wins：已向旧班 #${older} 发送 stop（HTTP ${code}）——同层旧班让位，交付由本班 #${BUILD_NUMBER} 承载（旧班 post 自行释放锁）"
+    else
+        log_warn "newest-wins：旧班 #${older} stop 返回 HTTP ${code}（凭据失效/已结束?）——不阻塞本班继续"
+        rm -f "$f" 2>/dev/null || true
+    fi
+    return 0
+}
+
+# 注册本班 live 标记（Queue Gate 入口调用；静默幂等）
+pipeline_supersede_register()
+{
+    local product="${PRODUCT:-}" layer="${LAYER:-}" dir
+    [ -n "$product" ] && [ -n "$layer" ] || return 0
+    dir=$(_supersede_state_dir "$product")
+    mkdir -p "$dir" 2>/dev/null || return 0
+    : > "${dir}/${BUILD_NUMBER}.${layer}.live" 2>/dev/null || true
+}
+
+# 标记本班进入 Deploy Prod（入口调用；此后更旧班不会被我 REST 中止——保护
+# 半成品；我自身也不该再被仅 live 的更新班推翻，见 lenient 扫描语义）
+pipeline_supersede_mark_deploying()
+{
+    local product="${PRODUCT:-}" layer="${LAYER:-}" dir
+    [ -n "$product" ] && [ -n "$layer" ] || return 0
+    dir=$(_supersede_state_dir "$product")
+    mkdir -p "$dir" 2>/dev/null || return 0
+    : > "${dir}/${BUILD_NUMBER}.${layer}.deploying" 2>/dev/null || true
+}
+
+# 核心扫描（acquire_deploy_lock 等待钩子 + 各入口显式调用）：
+# 返回 0=无超越；2=本班应让位（哨兵文件已写）；更旧班在途时按语境主动中止
+pipeline_supersede_scan()
+{
+    local product="${PRODUCT:-}" layer="${LAYER:-}"
+    local mode="${NODA_SUPERSEDE_MODE:-strict}"
+    if [ -z "$product" ] || [ -z "$layer" ]; then
+        return 0
+    fi
+    local dir my stem n flayer f
+    local newest_live=0 newest_success=0 older_live=""
+    dir=$(_supersede_state_dir "$product")
+    [ -d "$dir" ] || return 0
+    my="${BUILD_NUMBER:-0}"
+    # 48h 陈旧标记清扫（殭尸 live 由活性复核剔除，这里兜底 done/aborted-by）
+    find "$dir" -type f -mmin +2880 -delete 2>/dev/null || true
+    for f in "$dir"/*.live "$dir"/*.done; do
+        [ -e "$f" ] || continue
+        stem=$(basename "$f")
+        n=${stem%%.*}
+        flayer=$(printf '%s' "$stem" | cut -d. -f2)
+        _supersede_layer_overlap "$layer" "$flayer" || continue
+        [ "$n" = "$my" ] && continue
+        case "${stem##*.}" in
+            live)
+                _supersede_marker_active "$f" || continue
+                if [ "$n" -gt "$my" ]; then
+                    newest_live=$n
+                elif [ "$mode" = "strict" ] && [ -z "$older_live" ]; then
+                    older_live=$n
+                fi
+                ;;
+            done)
+                if [ "$(head -n1 "$f" 2>/dev/null)" = "SUCCESS" ] && [ "$n" -gt "$my" ]; then
+                    newest_success=$n
+                fi
+                ;;
+        esac
+    done
+    # ① 已被成功交付超越：任何语境都让位（再部署只会回退覆盖最新交付）
+    if [ "$newest_success" -gt 0 ]; then
+        _supersede_yield "$newest_success" "已 SUCCESS 交付"
+        return 2
+    fi
+    # ② strict 语境：更新班 live 即让位（含排队刚出队者）
+    if [ "$newest_live" -gt 0 ] && [ "$mode" = "strict" ]; then
+        _supersede_yield "$newest_live" "live"
+        return 2
+    fi
+    # ③ strict 语境：更旧班 live（审批窗滞留/在途）→ 主动中止旧班
+    if [ -n "$older_live" ] && [ "$mode" = "strict" ]; then
+        _supersede_abort_older "$older_live"
+    fi
+    return 0
+}
+
+# 收尾（post always 调用，无 Doppler 依赖）：done 标记落终态 + 清本班
+# live/deploying/让位哨兵；殭尸标记由活性复核与 48h 清扫兜底
+pipeline_supersede_finalize()
+{
+    local product="${PRODUCT:-}" layer="${LAYER:-}" dir stem
+    [ -n "$product" ] && [ -n "$layer" ] || return 0
+    dir=$(_supersede_state_dir "$product")
+    if [ -d "$dir" ]; then
+        for stem in "${BUILD_NUMBER}.${layer}.live" "${BUILD_NUMBER}.${layer}.deploying"; do
+            rm -f "${dir}/${stem}" 2>/dev/null || true
+        done
+        printf '%s' "${SUPERSEDE_RESULT:-UNKNOWN}" \
+            > "${dir}/${BUILD_NUMBER}.${layer}.done" 2>/dev/null || true
+    fi
+    rm -f "/tmp/noda-superseded-${BUILD_NUMBER:-0}.flag" 2>/dev/null || true
+}
+
 # pipeline_queue_gate - 同产品同层队列门禁（Jenkinsfile 首阶段调用，2026-09-13；
 # 2026-12-17 锁名按层拆分，见 _gate_lock_name）
 # 语义：同一产品同一层的多条 Pipeline 不允许同时构建——后触发者在门禁处等待
@@ -5277,7 +5519,14 @@ pipeline_queue_gate()
         return 0
     fi
     log_info "队列门禁 [$svc/$layer]：同产品同层互斥——同层发布进行中时本构建在此等待（最长 ${GATE_WAIT_SECONDS:-900}s）..."
-    if ! acquire_deploy_lock "${GATE_WAIT_SECONDS:-900}" "$lock_name"; then
+    local gate_rc=0
+    acquire_deploy_lock "${GATE_WAIT_SECONDS:-900}" "$lock_name" || gate_rc=$?
+    if [ "$gate_rc" -eq 2 ]; then
+        # newest-wins 让位（等待钩子发现被同层更新班超越）——非故障，语义分流
+        log_warn "队列门禁 [$svc/$layer]：本班被同层更新班次超越，让位中止（newest-wins）"
+        return 2
+    fi
+    if [ "$gate_rc" -ne 0 ]; then
         log_error "同产品同层 $svc/$layer 的发布等待超时（${GATE_WAIT_SECONDS:-900}s 未获得锁）——本构建终止，请稍后重试"
         return 1
     fi
