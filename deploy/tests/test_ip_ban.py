@@ -1868,3 +1868,79 @@ def test_verify_cycles_paired_with_1min_cron(ip_ban):
     """#45 配套：cron 降为 * * * * * 后观察窗 30 轮 × 1 分钟 = 30 分钟，
     与原 */5 × 6 轮等时——按轮计数的语义不随扫描节奏漂移"""
     assert ip_ban.VERIFY_CYCLES == 30
+
+
+# ---- 2026-12-19 #726 紧急全站挑战：NZ/AU/TW 亦挑战，保 IP 真值豁免 ----
+
+def test_emergency_geo_clause_shape(ip_ban):
+    """紧急条款：无国别豁免（NZ/AU/TW 亦挑战）、无 DuckAssist UA 软豁免；
+    保留 cf.client.bot + Google 官方段/ASN + Ahrefs 段 + 站主 IP 真值豁免
+    （SEO 生命线：Googlebot 不解挑战，去了=索引死）"""
+    cl = ip_ban.emergency_geo_clause()
+    assert cl != ip_ban.GEO_CLAUSE
+    assert "ip.geoip.country" not in cl
+    assert "DuckAssistBot" not in cl
+    assert "cf.client.bot" in cl
+    assert "15169" in cl and "396982" in cl
+    for frag in ("66.249.64.0/19", "209.85.128.0/17", "202.8.40.0/23",
+                 "47.72.103.104"):
+        assert frag in cl
+
+
+def test_apply_geo_rule_emergency_enforce_swaps_expression(ip_ban):
+    """紧急激活：live=canonical → enforce 换写紧急条款（changed=True，ref 不变）"""
+    rules = [{"action": ip_ban.GEO_ACTION, "expression": ip_ban.GEO_CLAUSE,
+              "description": ip_ban.GEO_DESC, "enabled": True,
+              "ref": ip_ban.GEO_REF}]
+    cl = ip_ban.emergency_geo_clause()
+    out, changed, alerts, fp = ip_ban.apply_geo_rule(
+        rules, "enforce", "noda.co.nz", clause=cl,
+        desc="geo-challenge EMERGENCY all-challenge")
+    assert changed and out[0]["expression"] == cl
+    assert out[0]["ref"] == ip_ban.GEO_REF
+    assert out[0]["action"] == ip_ban.GEO_ACTION
+
+
+def test_apply_geo_rule_emergency_live_noop(ip_ban):
+    """live 已是紧急条款 → 零变化（不每轮重复 PUT）"""
+    cl = ip_ban.emergency_geo_clause()
+    rules = [{"action": ip_ban.GEO_ACTION, "expression": cl,
+              "description": "geo-challenge EMERGENCY x", "enabled": True,
+              "ref": ip_ban.GEO_REF}]
+    out, changed, alerts, fp = ip_ban.apply_geo_rule(
+        rules, "enforce", "noda.co.nz", clause=cl,
+        desc="geo-challenge EMERGENCY x")
+    assert not changed and alerts == []
+
+
+def test_apply_geo_rule_expiry_pulls_back_canonical(ip_ban):
+    """紧急到期（clause 归 canonical）：live=紧急条款被拉回（changed=True）"""
+    cl = ip_ban.emergency_geo_clause()
+    rules = [{"action": ip_ban.GEO_ACTION, "expression": cl,
+              "description": "geo-challenge EMERGENCY x", "enabled": True,
+              "ref": ip_ban.GEO_REF}]
+    out, changed, alerts, fp = ip_ban.apply_geo_rule(
+        rules, "enforce", "noda.co.nz")
+    assert changed and out[0]["expression"] == ip_ban.GEO_CLAUSE
+
+
+def test_emergency_desc_keeps_marker(ip_ban):
+    """紧急期 description 仍以 GEO_MARKER 起头——#20 前缀守护与规则定位不漂移"""
+    desc = ip_ban.emergency_geo_desc(1797620000)
+    assert desc.startswith(ip_ban.GEO_MARKER)
+    assert "EMERGENCY" in desc
+
+
+def test_decide_emergency_burst_threshold_and_one_shot(ip_ban):
+    """tripwire 单轮 ≥ 阈值 → 开启一次（TG 消息）；未达阈值/已激活 → 不动"""
+    st = {}
+    until, msg = ip_ban.decide_emergency(st, 7, 1000000)
+    assert until == 1000000 + ip_ban.EMERGENCY_TTL and msg
+    assert st["emergency_until"] == until
+    st2 = {}
+    until2, msg2 = ip_ban.decide_emergency(
+        st2, ip_ban.EMERGENCY_TRIP_BURST_N - 1, 1000000)
+    assert until2 is None and msg2 is None
+    st3 = {"emergency_until": 1000000 + 3000}
+    until3, msg3 = ip_ban.decide_emergency(st3, 9, 1000000)
+    assert until3 is None and msg3 is None

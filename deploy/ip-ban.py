@@ -167,6 +167,18 @@ OAI-SearchBot UA 仍按伪装计 bot、撞哨兵照封。
   强度不变（trip_bans 对任意 /__trip 命中无条件重新提案）。
 - 修复③（通报缺口）：挤出交通知段发 TG（与封禁同级），挤出-only 轮不再记
   no action。
+
+2026-12-19 紧急全站挑战（#726 业主拍板「被集中攻击时 NZ 页也要 challenge」）：
+geo-challenge 规则条款可切换紧急形态——挑战 zone 全部流量（NZ/AU/TW、admin、
+全部主机名），豁免仅 IP 真值（cf.client.bot/Google 15169+396982+官方段/Ahrefs
+段/站主），摘国别与 DuckAssistBot UA 软豁免（Googlebot 不解挑战故官方段豁免
+不可去=SEO 生命线）。触发：手动 `ip-ban.py emergency [分钟]` / 自动（tripwire
+单轮 ≥5 出口，住宅代理判例量级）；TTL 1 小时到期自动拉回 canonical + TG。
+Free 版 5/5 配额满故不加新规则，条款并入 geo-challenge（动作同为
+managed_challenge）。取证背景：6h 源站 2418 独立 IP 国别分布 US 71%
+（Googlebot+OCI Epochal 爬虫）/IE 332（Meta 预览家族）/NZ 192，印度 0；
+非 NZ 200 通过者（加拿大/以色列）为挑战解锁后的真人 PWA 会话——challenge
+生效。
 """
 
 import ipaddress
@@ -1816,6 +1828,19 @@ GEO_CLAUSE = (
 GEO_ZONES = ("noda.co.nz",)   # shuotong.wang zone 无此规则，不受影响（复用
                               # HOTLINK_ZONES 模式：main 循环只对成员 zone 调用）
 
+# ---- 紧急全站挑战（2026-12-19 #726 业主拍板：集中攻击时 NZ/AU/TW 亦挑战）----
+# 触发双通道：① `ip-ban.py emergency [分钟]` 手动；② tripwire 单轮出口数
+# ≥ EMERGENCY_TRIP_BURST_N 自动开 EMERGENCY_TTL（decide_emergency）。条款并入
+# geo-challenge 规则（Free 版 5/5 配额满不能加新条；动作同为 managed_challenge），
+# 到期 apply_geo_rule 自动按 canonical 拉回并 TG。
+# 豁免只保 IP 真值三类（cf.client.bot / Google ASN 15169+396982+官方段 /
+# Ahrefs 段 / 站主）——SEO 生命线不可去：Googlebot 不解 Managed Challenge，
+# 去掉=索引死；摘除的是国别豁免（NZ/AU/TW 亦挑战）与 DuckAssistBot UA 软豁免。
+EMERGENCY_TRIP_BURST_N = 5          # 单轮 tripwire 出口数阈值（住宅代理判例一波 13-16）
+EMERGENCY_TTL = 60 * 60             # 紧急期 1 小时（业主口径），到期自动解除
+EMERGENCY_GEO_DESC = (GEO_MARKER + " EMERGENCY all-challenge until %s "
+                      "(NZ/AU/TW included; only verified-bots/Google/Ahrefs/owner exempt)")
+
 
 def geo_rule_mode():
     """GEO_RULE_MODE（os.environ 优先，其次 ENV_FILE，同 ALLOW_CIDRS 口径）：
@@ -1836,7 +1861,40 @@ def _geo_diff_note(live, canonical, ctx=40):
                canonical[max(0, i - ctx):i + ctx]))
 
 
-def apply_geo_rule(rules, mode, zone):
+def emergency_geo_clause():
+    """紧急条款（#726）：挑战 zone 全部流量——含 NZ/AU/TW、admin、全部主机名；
+    豁免仅 IP 真值：cf.client.bot / Google（ASN 15169+396982+官方段）/ Ahrefs
+    段 / 站主 IP。与 GEO_CLAUSE 同豁免基座保 SEO，摘国别与 UA 软豁免。"""
+    return ('((not cf.client.bot) and (ip.geoip.asnum ne 15169 '
+            'and ip.geoip.asnum ne 396982) and '
+            '(not ip.src in {66.249.64.0/19 '
+            '209.85.128.0/17 2001:4860:7::/48 '
+            '202.8.40.0/23 202.8.42.0/23}) and '
+            '(not ip.src in {%s}))' % " ".join(sorted(OWNER_IPS)))
+
+
+def emergency_geo_desc(until_epoch):
+    """紧急期 description（保持 GEO_MARKER 前缀——#20 前缀守护与规则定位不漂移）"""
+    return EMERGENCY_GEO_DESC % time.strftime("%F %T %Z", time.gmtime(until_epoch))
+
+
+def decide_emergency(state, trip_count, now):
+    """集中攻击自动紧急判定（纯函数，单测直接打）：单轮 tripwire 出口
+    ≥EMERGENCY_TRIP_BURST_N 且未激活 → 写 state.emergency_until 并返回 TG 消息；
+    未达阈值/已激活 → (None, None)。"""
+    if (trip_count >= EMERGENCY_TRIP_BURST_N
+            and (state.get("emergency_until") or 0) <= now):
+        until = now + EMERGENCY_TTL
+        state["emergency_until"] = until
+        return until, ("ip-ban: 检测到集中指纹攻击（单轮 %d 出口 ≥ %d），自动开启"
+                       "全站挑战 %d 分钟（含 NZ；验证爬虫/Google/Ahrefs/站主仍豁免），"
+                       "至 %s"
+                       % (trip_count, EMERGENCY_TRIP_BURST_N, EMERGENCY_TTL // 60,
+                          time.strftime("%F %T %Z", time.gmtime(until))))
+    return None, None
+
+
+def apply_geo_rule(rules, mode, zone, clause=GEO_CLAUSE, desc=GEO_DESC):
     """geo-challenge 规则守护（#19）。返回 (同一列表, 是否有变化, TG 告警列表,
     漂移指纹)。健康判定只比 expression/action/enabled——description 不比
     （desc 由 live 起步，比了会在首轮 enforce 产生无谓写；前缀漂移归 #20 守护），
@@ -1851,7 +1909,7 @@ def apply_geo_rule(rules, mode, zone):
     rule = next((r for r in rules
                  if str(r.get("description", "")).startswith(GEO_MARKER)
                  or r.get("ref") == GEO_REF), None)
-    if (rule and rule.get("expression") == GEO_CLAUSE
+    if (rule and rule.get("expression") == clause
             and rule.get("action") == GEO_ACTION
             and rule.get("enabled", True)):
         return rules, False, [], ""
@@ -1862,33 +1920,33 @@ def apply_geo_rule(rules, mode, zone):
         fp = "missing"
         if enforce:
             rules.append({"action": GEO_ACTION, "action_parameters": {},
-                          "expression": GEO_CLAUSE, "description": GEO_DESC,
+                          "expression": clause, "description": desc,
                           "enabled": True, "ref": GEO_REF})
             log("geo-rule[%s]: missing → recreated (enforce)" % zone)
             return rules, True, ["ip-ban: geo-challenge 规则缺失[%s]，%s 已按 "
                                  "canonical 重建:\n%s"
-                                 % (zone, label, GEO_CLAUSE)], fp
+                                 % (zone, label, clause)], fp
         log("geo-rule[%s]: missing（%s 只告警零回写）" % (zone, label))
         return rules, False, ["ip-ban: geo-challenge 规则缺失[%s]（%s：零回写"
                              "仅告警）——canonical 期望:\n%s"
-                             % (zone, label, GEO_CLAUSE)], fp
+                             % (zone, label, clause)], fp
     live = str(rule.get("expression", ""))
     fp = "drift:%r:%s:%s" % (live, rule.get("action"), rule.get("enabled"))
     if enforce:
-        rule["expression"] = GEO_CLAUSE
+        rule["expression"] = clause
         rule["action"] = GEO_ACTION
-        rule["description"] = GEO_DESC
+        rule["description"] = desc
         rule["enabled"] = True
         log("geo-rule[%s]: drifted → pulled back (enforce)" % zone)
         return rules, True, ["ip-ban: geo-challenge 漂移[%s]，%s 已拉回 canonical。"
                              "漂移前(线上):\n%s\n拉回后(canonical):\n%s\n%s"
-                             % (zone, label, live, GEO_CLAUSE,
-                                _geo_diff_note(live, GEO_CLAUSE))], fp
+                             % (zone, label, live, clause,
+                                _geo_diff_note(live, clause))], fp
     log("geo-rule[%s]: drift detected（%s 零回写）" % (zone, label))
     return rules, False, ["ip-ban: geo-challenge 漂移[%s]（%s：零回写仅告警）。"
                           "漂移前(线上):\n%s\n漂移后(canonical):\n%s\n%s"
-                          % (zone, label, live, GEO_CLAUSE,
-                             _geo_diff_note(live, GEO_CLAUSE))], fp
+                          % (zone, label, live, clause,
+                             _geo_diff_note(live, clause))], fp
 
 
 def step_geo_guard(guard, zone, drift_fp, alerts, log):
@@ -2554,6 +2612,14 @@ def main():
     # #18 取证增强：candidate 日志带 UA 样本；命中样本入 state 环形缓冲
     # （ip/ua/referer/时间——源站日志只留 8 小时，state 是唯一长期取证面）。
     apply_trip_proposals(events, bans, proposals)
+
+    # ---- 紧急全站挑战（#726）：集中指纹攻击自动触发；条款在下方 CF 同步生效，
+    # 到期解除在通知段（geo 已拉回 canonical 后发 TG）----
+    em_until = int(state.get("emergency_until") or 0)
+    em_engage_msg = None
+    if em_until <= now:
+        _, em_engage_msg = decide_emergency(state, len(trip_bans(events)), now)
+        em_until = int(state.get("emergency_until") or 0)
     state["trip_samples"] = record_trip_samples(
         state.get("trip_samples") or [], events, now)
 
@@ -2622,6 +2688,9 @@ def main():
     rule_guard = state.get("rule_guard") or {}  # #20 前缀守护告警去重指纹
     guard_alerts = []                         # #19/#20 守护告警（对账发现即收集）
     geo_mode = geo_rule_mode()
+    em_active = em_until > now
+    em_clause = emergency_geo_clause() if em_active else GEO_CLAUSE
+    em_desc = emergency_geo_desc(em_until) if em_active else GEO_DESC
     try:
         cf = load_cf_token()
         ids = {}
@@ -2663,7 +2732,7 @@ def main():
                 geo_changed = False
                 if zname in GEO_ZONES:
                     rules, geo_changed, g_alerts, geo_fp = apply_geo_rule(
-                        rules, geo_mode, zname)
+                        rules, geo_mode, zname, clause=em_clause, desc=em_desc)
                     geo_guard, g_alerts = step_geo_guard(
                         geo_guard, zname, geo_fp, g_alerts, log)
                     guard_alerts.extend(g_alerts)
@@ -2711,6 +2780,14 @@ def main():
             heads += "…共 %d 段" % len(evicted)
         tg("ip-ban: 黑名单容量 %d 满，挤出 %d 段（tripwire 优先、池内最早到期）：%s"
            % (MAX_ENTRIES, len(evicted), heads))
+    if em_engage_msg:
+        tg(em_engage_msg)
+    if (state.get("emergency_until") or 0) and \
+            (state.get("emergency_until") or 0) <= now:
+        state.pop("emergency_until", None)
+        log("emergency expired: geo-challenge 已拉回 canonical")
+        tg("ip-ban: 全站挑战到期解除，geo-challenge 已拉回 canonical"
+           "（NZ/AU/TW 恢复放行）")
     for msg in verify_alerts:
         tg("ip-ban: %s" % msg)
     for k in new_persist:
@@ -2727,4 +2804,19 @@ def main():
 
 
 if __name__ == "__main__":
+    if "emergency" in sys.argv:
+        idx = sys.argv.index("emergency")
+        try:
+            mins = max(1, int(sys.argv[idx + 1]))
+        except (IndexError, ValueError):
+            mins = 60
+        until = int(time.time()) + mins * 60
+        st = load_state()
+        st["emergency_until"] = until
+        save_state(st)
+        log("emergency engaged manually until %d (%d min)" % (until, mins))
+        tg("ip-ban: 手动开启全站挑战 %d 分钟（含 NZ/AU/TW 全主机；cf.client.bot+"
+           "Google/Ahrefs 段+站主仍豁免），至 %s，到期自动解除"
+           % (mins, time.strftime("%F %T %Z", time.gmtime(until))))
+        sys.exit(0)
     main()
