@@ -2834,7 +2834,7 @@ pipeline_build_static_artifacts()
     # _tree.txt，其余悬停 payload 维持剔除口径不变。
     (cd "$web_dir/out" && find . -type f ! -name '.noda-manifest' ! -name '.noda-artifact-hash' \
         ! \( -name '__next.*' ! -name '__next._tree.txt' \) \
-        -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256) \
+        -print0 | LC_ALL=C sort -z | xargs -0 -P 8 -n 500 shasum -a 256 | LC_ALL=C sort) \
         > "$web_dir/out/.noda-manifest"
     b_tree=$(shasum -a 256 < "$web_dir/out/.noda-manifest" | awk '{print $1}')
     b_count=$(( $(wc -l < "$web_dir/out/.noda-manifest" | tr -d ' ') + 2 ))
