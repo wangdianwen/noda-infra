@@ -107,6 +107,31 @@ pipeline {
                     // 描述用纯文本：列表 widget 对 HTML 转义，<b> 会原样露出（2026-12-15）
                     currentBuild.description = "产品 ${params.PRODUCT} · 层 ${params.LAYER}（api=后端 / static=前端 / all=一起） · 模式 ${params.DEPLOY_MODE}"
                 }
+                // 目标 SHA 提前披露（2026-12-19）：desc 带内层 SHA+标题的写入点
+                // 在内层 checkout 之后（Build stage 末尾），浅克隆 1~9 分钟 + 排队
+                // 等锁最长 30m——期间列表页只有裸参数，无从分辨班次部署内容
+                // （同日业主两度问「no commit 是哪个提交」）。此处 ls-remote 秒级
+                // 取 origin/main 目标 SHA 先写 desc；Build stage checkout 后覆写为
+                // 真实 SHA+标题（排队期间 main 前移的场景本就有新鲜度门禁拒班
+                // 兜底，「预计」偏差窗口极小）。timeout 30 是硬要求：无超时网络
+                // 调用会挂死整个班次（#1264 curl 判例同型）；失败 fail-open 保持
+                // 上方参数格式，不影响班次
+                script {
+                    try {
+                        def expectedSha = ''
+                        withCredentials([sshUserPrivateKey(credentialsId: 'noda-apps-git-credentials', keyFileVariable: 'APPS_GIT_KEY')]) {
+                            expectedSha = sh(
+                                script: 'GIT_SSH_COMMAND="ssh -i $APPS_GIT_KEY -o StrictHostKeyChecking=no -o BatchMode=yes" timeout 30 git ls-remote git@github.com:wangdianwen/noda-apps.git refs/heads/main | cut -f1 | cut -c1-7',
+                                returnStdout: true
+                            ).trim()
+                        }
+                        if (expectedSha) {
+                            currentBuild.description = "预计部署 noda-apps ${expectedSha}（内层 checkout 中，标题随后更新） · 产品 ${params.PRODUCT} · 层 ${params.LAYER} · 模式 ${params.DEPLOY_MODE}"
+                        }
+                    } catch (Exception ignored) {
+                        // fail-open：ls-remote 失败不阻塞班次，desc 保持上方参数格式
+                    }
+                }
                 // ⓪½ newest-wins 守卫（2026-12-18 #1970/#1971 判例，业主拍板）：
                 //    注册本班 live 标记 + 入口扫描——被同层更新班次超越（live/已
                 //    SUCCESS）即让位 ABORTED（哨兵文件带超越班号）；发现更旧同层班
