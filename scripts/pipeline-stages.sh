@@ -797,8 +797,10 @@ pipeline_test()
     esac
 
     # Node 侧 lint/test（2026-09-13 补过滤：此前由 Jenkinsfile 两个独立 sh 步骤全仓
-    # pnpm lint / pnpm test，static 发布也要等全仓 1-2 分钟）。不按 LAYER 跳过——
-    # static 发布的挡板就是 Node lint/test。
+    # pnpm lint / pnpm test，static 发布也要等全仓 1-2 分钟）。
+    # #708（2026-12-19 业主拍板「api 班次裁 Node 切片」）：LAYER=api 跳过——api
+    # 发版不发货任何 web 代码，web 挡板（biome/vitest/tsc）由 static 班次把守
+    # （static 班次本切片原样全跑），省 2.5m/班；all 班次含 static 产物，保留。
     # 用 turbo --filter '<pkg>...'（三点 = 该包 + 其 workspace 依赖，与 root 脚本同
     # 工具链且有任务缓存）；turbo 对无对应 task 的包静默跳过（nearby 无 test、
     # auth/comment 无 lint，实测 exit 0 + WARNING），依赖包先 ^build 再 test。
@@ -810,7 +812,10 @@ pipeline_test()
     # #854/#858 实证：turbo test 失败被吞、继续打 ✅ 直达部署段（#45 时代的
     # set -e 修复无效）。&& 链与 Go 段同机制，不依赖 errexit 语义。
     local node_test_ok=0
-    (
+    if [ "${LAYER_FILTER:-all}" = "api" ]; then
+        log_info "Node lint/test: LAYER=api 跳过（web 挡板由 static 班次把守，#708）"
+        node_test_ok=1
+    elif (
         cd "$apps_dir" &&
         if [ -z "$node_pkg" ]; then
             log_warn "Node lint/test: PRODUCT(${PRODUCT_FILTER:-未设置}) 无包映射，回退全仓 pnpm lint + pnpm test" &&
@@ -825,7 +830,9 @@ pipeline_test()
             pnpm test:i18n &&
             pnpm exec turbo run typecheck --filter="$node_pkg..."
         fi
-    ) && node_test_ok=1
+    ); then
+        node_test_ok=1
+    fi
     if [ "$node_test_ok" != "1" ]; then
         log_error "Node lint/test 失败（PRODUCT=${PRODUCT_FILTER:-未设置}）"
         return 1
