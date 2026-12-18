@@ -100,6 +100,12 @@ pipeline {
             }
             steps {
                 script {
+                    // www 无 API 面 fast-fail（#708 业主裁定 2026-12-19，#1999 误触发判例）：
+                    // www=纯静态站（桶发布，运行时零 Node/零 Go），LAYER=api 会白烧共享
+                    // 聚合镜像发版并连带重启全产品 noda-api-prod——直接红，提示正确层
+                    if (params.PRODUCT == 'www' && params.LAYER == 'api') {
+                        error("⛔ PRODUCT=www 无 API 面（纯静态站）：LAYER=api 形态已禁用——www 内容发布请用 LAYER=static")
+                    }
                     // Stage View / Job 页一眼看出这次发布是什么。
                     // 2026-12-15 提到门禁入口：原在门禁之后设置，排队中的班
                     // 列表页只显示裸构建号（#1840），看不出是什么产品在排队
