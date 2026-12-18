@@ -272,6 +272,7 @@ remote_docker_exec()
 {
     local container="$1"
     local cmd="$2"
+    local timeout="${3:-30}"   # #47：慢命令（pg_dumpall 备份等）传大值；exec_timeout=timeout×20，默认 30→600s 在同盘并发重 I/O 下不够（2026-12-19 判例）
 
     if [ -z "$R4S_HOST" ]; then
         log_error "R4S_HOST 未初始化，请先调用 setup_remote"
@@ -279,7 +280,7 @@ remote_docker_exec()
     fi
 
     # 嵌套 SSH：ssh root@$R4S_HOST "docker exec $container $cmd"（per D-12）
-    remote_exec "docker exec $container $cmd"
+    remote_exec "docker exec $container $cmd" "$timeout"
 }
 
 # ============================================
