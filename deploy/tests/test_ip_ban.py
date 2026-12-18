@@ -849,6 +849,59 @@ def test_flood32_attack_priority_over_browser_shape(ip_ban):
     assert ttl == 30 * 24 * 3600 and reason.startswith("attack-urls")
 
 
+# ---- 2026-12-19 豁免配额帽 + 阈值窗口归一（103.76.164.234 browser-burst
+#      滥用判例，业主裁定）----
+
+def test_flood_tier_threshold_scales_with_window(ip_ban):
+    """阈值按 300s 标准窗折算：标准窗=设计原值；cron 每分钟化后 60s 窗
+    折算 1/5（浏览器档 60、严档 12），修复固定阈值的窗口缩水漂移"""
+    assert ip_ban.flood_tier_threshold(0, 0, 300) == 300
+    assert ip_ban.flood_tier_threshold(1, 0, 300) == 60
+    assert ip_ban.flood_tier_threshold(0, 0, 60) == 60
+    assert ip_ban.flood_tier_threshold(1, 0, 60) == 12
+    assert ip_ban.flood_tier_threshold(0, 0, 216) == 216
+    assert ip_ban.flood_tier_threshold(1, 0, 216) == 43
+    assert ip_ban.flood_tier_threshold(1, 0, 1) == 1     # 窗口下限保护
+
+
+def test_flood32_browser_exempt_cap_3rounds(ip_ban):
+    """豁免配额帽：24h 内满 3 轮停用豁免（判例：100-134 req/min 骑豁免）——
+    第 4 轮按浏览器档折算阈值封禁；WARP 真人单次爆发（帽内）不受影响"""
+    assert ip_ban.BROWSER_EXEMPT_CAP == 3
+    # 帽内（0~2 轮已记账）→ 豁免照旧 None
+    assert ip_ban.decide_flood32(100, 0, 5, 0, 0, NOW, 60,
+                                 exempt_rounds_24h=0) is None
+    assert ip_ban.decide_flood32(100, 0, 5, 0, 0, NOW, 60,
+                                 exempt_rounds_24h=2) is None
+    # 满帽 3 轮 → 第 4 轮不再豁免：100 req/60s ≥ 折算浏览器档 60 → 封
+    reason, ttl = ip_ban.decide_flood32(100, 0, 5, 0, 0, NOW, 60,
+                                        exempt_rounds_24h=3)
+    assert "browser-tier" in reason and "first" in reason
+    assert ttl == ip_ban.BAN_TTL_FIRST == 24 * 3600
+    # 满帽 + 7 天内有洪水前科 → 复犯 7 天
+    reason, ttl = ip_ban.decide_flood32(100, 0, 5, 0, NOW - 3600, NOW, 60,
+                                        exempt_rounds_24h=3)
+    assert ttl == ip_ban.BAN_TTL and "repeat" in reason
+    # 满帽但子阈值（<60/60s）→ 仍不封（无豁免可给但阈值没到）
+    assert ip_ban.decide_flood32(59, 0, 5, 0, 0, NOW, 60,
+                                 exempt_rounds_24h=3) is None
+    # 严档（夹 bot-UA）不走豁免、不受帽影响：30 req/60s ≥ 折算严档 12
+    reason, ttl = ip_ban.decide_flood32(30, 1, 0, 0, 0, NOW, 60,
+                                        exempt_rounds_24h=0)
+    assert "strict-tier" in reason
+
+
+def test_exempt_round_note_records_only_real_saves(ip_ban):
+    """豁免记账只认「真被救下」：帽内且过折算阈值才记 1 轮；子阈值流量
+    （CGNAT 共享出口低速真人）与满帽后一律不入账"""
+    recs = ip_ban.exempt_round_note([], 100, 60, NOW)
+    assert recs == [NOW]
+    assert ip_ban.exempt_round_note(recs, 59, 60, NOW) == recs      # 子阈值不记
+    full = recs + [NOW - 1, NOW - 2]
+    assert len(full) == ip_ban.BROWSER_EXEMPT_CAP
+    assert ip_ban.exempt_round_note(full, 100, 60, NOW) == full     # 满帽不记
+
+
 def test_attack_re_wp_probe_paths(ip_ban):
     """2026-10-24 判例：WP 扫描器 20 发 wlwmanifest/xmlrpc/wp-includes 探测
     全 404 溜走（旧规则只认 wp-config/content/login）→ 三类路径必须命中"""
@@ -997,6 +1050,29 @@ def test_verify_alerts_when_banned_ip_still_hits(ip_ban):
     verify2, alerts = ip_ban.step_verification(verify, ev, [], logs.append)
     assert len(alerts) == 1 and "9.9.9.9" in alerts[0] and "7 次" in alerts[0]
     assert verify2["9.9.9.9/32"]["alerted"] and verify2["9.9.9.9/32"]["hits"] == 7
+
+
+def test_verify_prunes_unbanned_cidrs(ip_ban):
+    """2026-12-19 联动硬化：cidr 出 bans（手动清空/对账清退）即出观察窗——
+    孤儿观察窗对回流 IP 连环误报「封禁未生效」的判例根治；不传 bans 的
+    老调用形态行为不变"""
+    logs = []
+    verify, _ = ip_ban.step_verification({}, [], [("9.9.9.9/32", "flood", 86400)],
+                                         logs.append, bans={})
+    assert "9.9.9.9/32" in verify
+    # 该 cidr 已不在 bans（黑名单被清空）→ 剪除，IP 回流也不再误报
+    verify, alerts = ip_ban.step_verification(verify, [_ev("9.9.9.9")] * 5, [],
+                                              logs.append, bans={})
+    assert "9.9.9.9/32" not in verify and alerts == []
+    # 观察窗内的在封 cidr 不受影响
+    verify2, _ = ip_ban.step_verification({}, [], [("9.9.9.9/32", "flood", 86400)],
+                                          logs.append,
+                                          bans={"9.9.9.9/32": {"until": 9}})
+    assert "9.9.9.9/32" in verify2
+    # 老调用形态（不传 bans）：新封禁照常入窗
+    verify3, _ = ip_ban.step_verification({}, [], [("9.9.9.9/32", "flood", 86400)],
+                                          logs.append)
+    assert "9.9.9.9/32" in verify3
 
 
 def test_verify_expires_clean_after_window(ip_ban, capsys):

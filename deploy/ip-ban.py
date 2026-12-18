@@ -168,6 +168,23 @@ OAI-SearchBot UA 仍按伪装计 bot、撞哨兵照封。
 - 修复③（通报缺口）：挤出交通知段发 TG（与封禁同级），挤出-only 轮不再记
   no action。
 
+2026-12-19 豁免配额帽（业主裁定「24h 内豁免超 N 轮即停用，降级 browser-tier 判」）：
+- 判例：103.76.164.234/32（AU 5GN 住宅，800x600 家族）真 Chrome headless
+  每轮拉 27-54 个生命周期端点攒 signals，100-134 req/min 无限骑 browser-burst
+  豁免（10:10-10:47 七轮 exempt，黑名单清空后 1 分钟即回流）——豁免在阈值
+  判定之前、无条件、无复犯记忆，是结构性洞。
+- 修复①（配额帽）：BROWSER_EXEMPT_CAP=3——24h 内同 /32 豁免满 3 轮即停用
+  （state.exempts 记账，仅「帽内且 cnt 过折算阈值=真被救下」的轮入账，子阈值
+  流量不记；满帽 24h 后自动恢复）。真人 WARP 场景单次爆发天然 ≤1 轮，零误伤；
+  家族持续刷第 4 轮起吃 browser-tier 折算阈值封禁（有前科升级 7 天）。
+- 修复②（阈值窗口归一 flood_tier_threshold）：a6df559 cron */5→每分钟后
+  window 从 ~300s 缩到 ~60s，固定阈值使浏览器档实际「300/60s」=设计 5 倍
+  宽松、严档「60/60s」=设计 5 倍严苛——阈值一律按 300s 标准窗折算，恢复
+  #37 设计语义且与 cron 频率解耦（预滤下限同步用折算严档）。
+- 修复③（观察窗联动）：step_verification 剪除已不在 bans 的 cidr——判例：
+  黑名单清空后孤儿观察窗对回流 IP 连环误报「封禁未生效」（TG 刷屏），
+  cidr 出 bans 即出观察窗。
+
 2026-12-19 紧急全站挑战（#46 业主拍板「被集中攻击时 NZ 页也要 challenge」）：
 geo-challenge 规则条款可切换紧急形态——挑战 zone 全部流量（NZ/AU/TW、admin、
 全部主机名），豁免仅 IP 真值（cf.client.bot/Google 15169+396982+官方段/Ahrefs
@@ -1301,6 +1318,9 @@ BAN24_MIN_PATHS = 15                         #   或去重路径数下限（枚�
 BAN32_REQ = 60                               # 单 IP 5 分钟窗洪水阈值（严档：夹 bot-UA 或 6h 内有攻击命中）
 BAN32_BROWSER_REQ = 300                      # #37 浏览器档阈值：零 bot-UA 且零攻击命中（5 分钟窗）
 BROWSER_SIGNAL_MIN = 3                       # 真人豁免：浏览器生命周期信号下限
+BROWSER_EXEMPT_CAP = 3                       # 豁免配额帽：24h 内满 3 轮停用豁免（2026-12-19 业主裁定）
+BROWSER_EXEMPT_WINDOW = 24 * 3600            # 豁免记账窗（满帽 24h 后自动恢复）
+MAX_EXEMPT_TRACK = 500                       # 豁免记账容量（按最近活动裁最旧）
 ATTACK_MIN = 5                               # 攻击 URL 命中下限（6h 滚动窗内按源 IP）
 ATTACK_TTL = 30 * 24 * 3600                  # 攻击型封禁 30 天
 MAX_ENTRIES = 64                             # 黑名单容量上限
@@ -2161,18 +2181,27 @@ def in_ranges(ip, cidrs):
     return in_nets(ip, [ipaddress.ip_network(c) for c in cidrs])
 
 
-def step_verification(verify, events, new_bans, log):
+def step_verification(verify, events, new_bans, log, bans=None):
     """封禁后源站验证（2026-10-24 执行缺口判例的自动化）。
 
     新封禁 CIDR 进观察名单（首跳 skip_first 跳过当轮——当轮 events 还含封禁前
     流量，直接计数会假告警）；此后每轮统计被封 IP 仍现于源站日志的次数，
     命中即告警（CF 边缘未拦住 = 执行缺口，需查防火墙事件）。观察窗满
-    VERIFY_CYCLES 轮出队并总结。返回 (更新后 verify dict, 本轮告警列表)。
+    VERIFY_CYCLES 轮出队并总结。
+    2026-12-19 联动硬化：cidr 已不在 bans（手动清空黑名单/对账清退）即出
+    观察窗——封禁都没了，「未生效」无从谈起，孤儿观察窗只产误报（判例：
+    清空黑名单后 103.76.164.234 连环 TG 刷屏）。
+    返回 (更新后 verify dict, 本轮告警列表)。
     """
     for cidr, _reason, _ttl in new_bans:
         if cidr not in verify:
             verify[cidr] = {"left": VERIFY_CYCLES + 1, "hits": 0,
                             "alerted": False, "skip_first": True}
+    if bans is not None:
+        fresh = {nb[0] for nb in new_bans}
+        for cidr in list(verify):
+            if cidr not in bans and cidr not in fresh:
+                del verify[cidr]
     alerts = []
     expired = []
     for cidr, v in verify.items():
@@ -2442,20 +2471,35 @@ def apply_safety(proposals):
     return proposals
 
 
+def flood_tier_threshold(botua, attack_hits, window_secs):
+    """洪水档阈值按 300s 标准窗折算（纯函数，单测直接打）。
+
+    2026-12-19 判例：a6df559 cron */5→每分钟后 window 从 ~300s 缩到 ~60s，
+    固定阈值使浏览器档 300 实际成为「300/60s」=设计 5 倍宽松、严档 60 成为
+    「60/60s」=设计 5 倍严苛——阈值一律折算回 300s 标准窗，恢复 #37 设计
+    语义（browser 300/5min、strict 60/5min）且与 cron 频率解耦。"""
+    base = BAN32_BROWSER_REQ if (botua == 0 and attack_hits == 0) else BAN32_REQ
+    return max(1, int(round(base * max(window_secs, 1) / 300.0)))
+
+
 def decide_flood32(cnt, botua, signals, attack_hits, last_flood_at, now,
-                   window_secs):
+                   window_secs, exempt_rounds_24h=0):
     """#37 /32 洪水判定（纯函数，主循环据返回值提案；单测直接打这里）。
 
     返回 (reason, ttl) 或 None（不封）。优先级与档位（顺序不变：攻击 >
     浏览器豁免 > 洪水阈值）：
       1. attack_hits ≥ ATTACK_MIN → 攻击 URL 优先，升级 30 天（不变）
       2. 零 bot-UA 且 signals ≥ BROWSER_SIGNAL_MIN → None，真人浏览器爆发
-         豁免（WARP 事件 2026-10-18 教训，不变）
+         豁免（WARP 事件 2026-10-18 教训）——2026-12-19 加配额帽：24h 内
+         该 /32 已豁免满 BROWSER_EXEMPT_CAP 轮即停用（browser-burst 豁免
+         滥用判例：真 Chrome headless 每轮拉生命周期端点攒 signals 无限骑
+         豁免，100+/min 永久放行；记账由调用方 exempt_round_note 完成）
       3. 阈值分档（#37 2026-10-24 误封 136.70.78.248 根因修复）：零 bot-UA
          且 6h 零攻击命中 → 浏览器档 BAN32_BROWSER_REQ=300——HTML 源站
          no-cache 每次导航都计数 + 老用户生命周期端点被 CF/浏览器缓存挡住，
          豁免信号攒不够 3 个，真人快速翻页 90req/216s 被误封；夹 bot-UA 或
-         有攻击前科 → 仍 BAN32_REQ=60 严档
+         有攻击前科 → 仍 BAN32_REQ=60 严档。2026-12-19 起阈值按 300s 标准
+         窗折算（flood_tier_threshold），修复 cron 每分钟化的窗口缩水漂移
       4. TTL：last_flood_at（state.history[cidr]，无前科 0）在 7 天内 →
          复犯 BAN_TTL=7 天，否则首犯 BAN_TTL_FIRST=1 天；reason 带档位与
          首犯/复犯标记，如 "single-ip flood 90 req/216s (browser-tier, first)"
@@ -2463,10 +2507,11 @@ def decide_flood32(cnt, botua, signals, attack_hits, last_flood_at, now,
     if attack_hits >= ATTACK_MIN:                 # 攻击 URL 优先：升级 30 天
         return ("attack-urls %d hits + flood %d req" % (attack_hits, cnt),
                 ATTACK_TTL)
-    if botua == 0 and signals >= BROWSER_SIGNAL_MIN:
-        return None                               # 真人浏览器爆发豁免（不变）
+    if (botua == 0 and signals >= BROWSER_SIGNAL_MIN
+            and exempt_rounds_24h < BROWSER_EXEMPT_CAP):
+        return None                     # 真人浏览器爆发豁免（2026-12-19 加帽）
     browser_tier = (botua == 0 and attack_hits == 0)
-    threshold = BAN32_BROWSER_REQ if browser_tier else BAN32_REQ
+    threshold = flood_tier_threshold(botua, attack_hits, window_secs)
     if cnt < threshold:
         return None
     repeat = last_flood_at > now - 7 * 24 * 3600
@@ -2476,6 +2521,16 @@ def decide_flood32(cnt, botua, signals, attack_hits, last_flood_at, now,
                  "browser" if browser_tier else "strict",
                  "repeat" if repeat else "first"))
     return (reason, ttl)
+
+
+def exempt_round_note(ex_recs, cnt, window_secs, now):
+    """豁免轮记账（纯函数，单测直接打）：本轮豁免真正救下一场封禁（帽内且
+    cnt ≥ 浏览器档折算阈值=无豁免即封）才记 1 轮；子阈值流量与满帽后一律
+    不记——CGNAT 共享出口的低速真人活动永远不会入账。"""
+    if len(ex_recs) < BROWSER_EXEMPT_CAP and cnt >= flood_tier_threshold(
+            0, 0, window_secs):
+        return ex_recs + [now]
+    return ex_recs
 
 
 def main():
@@ -2614,22 +2669,33 @@ def main():
                    100.0 * botua / hits, len(paths), attack))
     # #37 洪水前科档案：cidr→上次洪水封禁 epoch（老 state 无 history 键自动补）
     flood_history = state.setdefault("history", {})
+    exempts = state.setdefault("exempts", {})
+    win_secs = max(now - since, 1)
+    floor_th = flood_tier_threshold(1, 0, win_secs)  # 严档=最低档，预滤下限
     for ip, st in window_ip_stats.items():
         cidr = ip + "/%s" % ("128" if ipaddress.ip_address(ip).version == 6
                              else "32")
         cnt = st[0]
-        if cnt < BAN32_REQ or cidr in bans or ip in OWNER_IPS:
+        if cnt < floor_th or cidr in bans or ip in OWNER_IPS:
             continue
         ah = ip_attack.get(ip, 0)
+        ex_recs = [t for t in exempts.get(cidr, ())
+                   if t > now - BROWSER_EXEMPT_WINDOW]
         hit = decide_flood32(cnt, st[2], st[1], ah,
-                             flood_history.get(cidr, 0), now, now - since)
+                             flood_history.get(cidr, 0), now, win_secs,
+                             exempt_rounds_24h=len(ex_recs))
         if hit is None:
             if st[2] == 0 and st[1] >= BROWSER_SIGNAL_MIN:
                 # 真人浏览器爆发豁免（WARP 事件 2026-10-18：iPhone 冷缓存首访
                 # 19 秒 82 请求触发洪水线误封 7 天）。零 bot-UA + 命中生命周期
                 # 端点（sw.js/manifest/_next chunk/__next RSC）= 真浏览器指纹。
-                log("exempt %s: browser-burst %d req (signals=%d, botua=0, "
-                    "attack=0)" % (cidr, cnt, st[1]))
+                # 2026-12-19 配额帽：仅「帽内且 cnt 过折算阈值=真被救下」才记
+                # 账（exempt_round_note），满帽后 decide 不再豁免走档位判定。
+                new_recs = exempt_round_note(ex_recs, cnt, win_secs, now)
+                if new_recs != ex_recs:
+                    exempts[cidr] = new_recs
+                log("exempt %s: browser-burst %d req (signals=%d, rounds=%d/%d)"
+                    % (cidr, cnt, st[1], len(new_recs), BROWSER_EXEMPT_CAP))
             continue
         reason, ttl = hit
         proposals[cidr] = (reason, ttl)
@@ -2639,6 +2705,16 @@ def main():
         for k in sorted(flood_history, key=flood_history.get)[
                 :len(flood_history) - MAX_FLOOD_HISTORY]:
             del flood_history[k]
+    for c in list(exempts):               # 豁免记账 24h 滚窗 + 容量防护
+        keep = [t for t in exempts[c] if t > now - BROWSER_EXEMPT_WINDOW]
+        if keep:
+            exempts[c] = keep
+        else:
+            del exempts[c]
+    if len(exempts) > MAX_EXEMPT_TRACK:
+        for k in sorted(exempts, key=lambda c: max(exempts[c]))[
+                :len(exempts) - MAX_EXEMPT_TRACK]:
+            del exempts[k]
     for ip, ah in ip_attack.items():            # 低慢速机密探测（不够洪水线也封）
         if ah < ATTACK_MIN:
             continue
@@ -2719,7 +2795,8 @@ def main():
 
     # ---- 封禁后源站验证（观察窗内被封 IP 仍现于源站=CF 执行缺口，TG 告警）----
     verify = state.get("verify") or {}
-    verify, verify_alerts = step_verification(verify, events, new_bans, log)
+    verify, verify_alerts = step_verification(verify, events, new_bans, log,
+                                              bans=bans)
     state["verify"] = verify
 
     # ---- 同步 CF 规则（多 zone：黑名单 + 机房 ASN 常驻规则同步到 ZONES 全部站点）----
