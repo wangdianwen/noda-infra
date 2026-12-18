@@ -1862,3 +1862,9 @@ def test_trim_capacity_noop_under_limit(ip_ban):
         "reason": "attack-urls", "ttl": ip_ban.ATTACK_TTL}
         for i in range(5)}
     assert ip_ban.trim_capacity(bans) == []
+
+
+def test_verify_cycles_paired_with_1min_cron(ip_ban):
+    """#45 配套：cron 降为 * * * * * 后观察窗 30 轮 × 1 分钟 = 30 分钟，
+    与原 */5 × 6 轮等时——按轮计数的语义不随扫描节奏漂移"""
+    assert ip_ban.VERIFY_CYCLES == 30
