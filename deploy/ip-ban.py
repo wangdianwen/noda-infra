@@ -148,6 +148,25 @@ OAI-SearchBot UA 仍按伪装计 bot、撞哨兵照封。
   内置快照——classify=skip/SAFETY/sweep/misban-watch D1 四层自动覆盖 DDG 全部
   出口）；Apple（applebot.apple.com/json）2026-11-22 实测连接失败暂缓，
   Yandex 无 JSON 源暂缓——官方清单仍不全，misban-watch D3 兜底检测。
+
+2026-12-19 加固（#45 住宅代理塞满判例，当日 07:15-07:30 NZDT 实证）：
+- fingerprint-tripwire 一波 67 出口（4 轮 cron）塞满 MAX_ENTRIES=64，capacity
+  按最早 until 静默挤出 3 个早封（121.74.147.217/182.48.142.187/122.60.34.9），
+  仅 log 无 TG、业主无感知；ASN 取证（Team Cymru 批量）63/63 全 NZ 消费网络
+  零机房（Spark 19/2degrees 13/Mercury 10/One NZ 8/Devoli 5/Starlink 5/Kordia
+  1/Sky 1），UA 随机化（Chrome 116-141 撒点+伪平台串 CentOS/Fedora i686）+
+  公网无主标记 XTPT/1.0——住宅代理轮换爬虫，NZ 身份精确绕过 geo-challenge 与
+  dc-ASN 挑战，/__trip 哨兵唯一生效防线（封后源站零残留、对手即停）。
+- 修复①（挤出优先级）：容量裁剪抽 trim_capacity/pick_eviction——tripwire
+  （单发指纹封禁）先于 attack/flood/persist（多轮行为验证的重封禁）出局，
+  池内按最早 until；无 tripwire 回退全局最早。反制「垃圾段占位腾位」打法。
+- 修复②（TTL 降档）：TRIP_TTL 30→7 天——a) 出口逐会话轮换下 30 天留存无
+  增量价值（判例中每出口仅 1-2 请求即弃）；b) NZ 消费段普遍 CGNAT，/32 封
+  共享出口误伤窗缩短 4 倍；c) 7 天自然过期令黑名单自愈，塞满攻击失效；d)
+  机房出口已有 dc 规则边缘挑战常驻，trip 留存价值本就低。重撞即重封，防线
+  强度不变（trip_bans 对任意 /__trip 命中无条件重新提案）。
+- 修复③（通报缺口）：挤出交通知段发 TG（与封禁同级），挤出-only 轮不再记
+  no action。
 """
 
 import ipaddress
@@ -1266,7 +1285,8 @@ BROWSER_SIGNAL_RE = re.compile(              # 真 PWA 浏览器生命周期端�
     r"|/_next/static/|/__next\.|/geo\.json$", re.I)
 CHROME_VER_RE = re.compile(r"chrome/(\d+)\.", re.I)
 TRIP_PATH = "/__trip"                # 800x600 指纹 tripwire 自报端点（nearby 内联 JS sendBeacon）
-TRIP_TTL = ATTACK_TTL                # 单发即封 30 天：出口逐会话轮换，同 IP 凑不出复犯
+TRIP_TTL = 7 * 24 * 3600             # 单发即封 7 天（#45 降档，原 ATTACK_TTL 30 天：住宅代理
+                                     # 判例三重代价见 changelog 2026-12-19——重撞即重封，防线强度不变）
 TRIP_REASON = "fingerprint-tripwire" # 800x600 headless 族（GA4 判例 2026-10-24 真实受众零撞车）
 TRIP_UA_MAX = 200                    # #18 取证样本 UA/referer 截断长度（合理长度，防撑爆日志/state）
 TRIP_SAMPLES_MAX = 50                # #18 state 命中样本环形缓冲容量（issue 下限 ≥20；单轮样本≈1 条，50 条≈数天）
@@ -2078,6 +2098,30 @@ def step_verification(verify, events, new_bans, log):
     return verify, alerts
 
 
+def pick_eviction(bans):
+    """容量挤出选择（纯函数，单测直接打）：tripwire 优先，池内按最早 until。
+
+    2026-12-19 #45 判例：住宅代理一波塞满 64 槽后按全局最早 until 挤出，会把
+    多轮行为验证的重封禁（attack/flood/persist）暴露给「先撒垃圾 trip 段占位、
+    再挤出真封禁」的腾位打法；tripwire 是单发指纹封禁（出口逐会话轮换、留存
+    价值低、重撞即重封），挤出代价最小，故优先出局；无 tripwire 回退全局最早。"""
+    trips = [c for c, b in bans.items() if b.get("reason") == TRIP_REASON]
+    pool = trips if trips else list(bans)
+    return min(pool, key=lambda c: bans[c]["until"])
+
+
+def trim_capacity(bans):
+    """容量裁剪（纯函数，单测直接打）：超 MAX_ENTRIES 反复挤出至 ≤上限。
+
+    返回挤出轨迹 [(cidr, entry)]（按挤出顺序）；log/TG 由调用方统一落。"""
+    evicted = []
+    while len(bans) > MAX_ENTRIES:
+        oldest = pick_eviction(bans)
+        evicted.append((oldest, bans[oldest]))
+        del bans[oldest]
+    return evicted
+
+
 def trip_bans(events):
     """tripwire 命中 → 封禁提案（纯函数，单测直接打）。
 
@@ -2085,7 +2129,7 @@ def trip_bans(events):
     单页零互动、城市 not set）真实受众分辨率零撞车——nearby 页面内联 JS 对该
     分辨率 sendBeacon('/__trip') 自报，源站日志见 exact /__trip 即封出口
     （v4 /32、v6 /64 复用 persist_key：机房 /24 有无辜邻居，/64 即订户级）。
-    族出口逐会话轮换，同 IP 凑不出第二次命中 → 单发即封 30 天；速率闸
+    族出口逐会话轮换，同 IP 凑不出第二次命中 → 单发即封 7 天（#45 降档）；速率闸
     （60/5min）与 persist 网（14 天 4 到访日）都够不上的低慢速模式由此补位，
     且出口无关（不依赖 ABUSE_ASNS 名单）。分辨率清单漂移由 GA4 哨兵人工判读
     后与读数层 BOT_RESOLUTIONS 同步扩表，不自动扩。
@@ -2548,11 +2592,10 @@ def main():
                       "reason": reason, "ttl": ttl}
         new_bans.append((cidr, reason, ttl))
 
-    # ---- 容量裁剪 ----
-    while len(bans) > MAX_ENTRIES:
-        oldest = min(bans, key=lambda c: bans[c]["until"])
-        del bans[oldest]
-        log("capacity: dropped %s" % oldest)
+    # ---- 容量裁剪（#45：tripwire 优先挤出，轨迹交通知段 TG 通报）----
+    evicted = trim_capacity(bans)
+    for cidr, _entry in evicted:
+        log("capacity: dropped %s" % cidr)
 
     # ---- 过期解封 ----
     unbanned = [(c, b.get("ttl", BAN_TTL)) for c, b in bans.items()
@@ -2659,13 +2702,20 @@ def main():
     for c, ttl in unbanned:
         log("UNBAN: %s silent %dd reached" % (c, ttl // 86400))
         tg("ip-ban: %s 静默满 %d 天，自动解封" % (c, ttl // 86400))
+    if evicted:                          # #45：挤出与封禁同级通报（原仅 log 静默）
+        heads = "、".join("%s（%s）" % (c, b.get("reason", "?"))
+                          for c, b in evicted[:8])
+        if len(evicted) > 8:
+            heads += "…共 %d 段" % len(evicted)
+        tg("ip-ban: 黑名单容量 %d 满，挤出 %d 段（tripwire 优先、池内最早到期）：%s"
+           % (MAX_ENTRIES, len(evicted), heads))
     for msg in verify_alerts:
         tg("ip-ban: %s" % msg)
     for k in new_persist:
         if not unsynced:
             tg("ip-ban: 坚持不懈来访者列入封禁 %s（14 天内≥4 日到访且零浏览器"
                "信号/零304；随 dc 规则 action=block）" % k)
-    if not new_bans and not unbanned and not verify_alerts:
+    if not new_bans and not unbanned and not verify_alerts and not evicted:
         log("no action: %d events scanned, blacklist=%d, tracks=%d"
             % (len(events), len(bans), len(tracks)))
 

@@ -1018,7 +1018,7 @@ def test_get_rules_tolerates_missing_entrypoint(ip_ban, monkeypatch):
 # 出第二次命中 → 单发即封；/24 会殃及机房无辜邻居，不用（v4 /32、v6 /64）。
 
 def test_trip_single_hit_bans_exit_ip(ip_ban):
-    """单次 /__trip 命中即 /32 提案 30 天——低慢速族速率闸永远够不上，指纹网补位"""
+    """单次 /__trip 命中即 /32 提案 7 天（#45 降档）——低慢速族速率闸永远够不上，指纹网补位"""
     events = [("203.0.113.7", "/__trip", "Mozilla/5.0 Chrome/156.0", "403"),
               ("203.0.113.7", "/zh/queenstown", "Mozilla/5.0 Chrome/156.0", "200")]
     assert ip_ban.trip_bans(events) == {
@@ -1779,3 +1779,86 @@ def test_rule_guard_blank_description_not_crash(ip_ban):
     missing, dups = ip_ban.check_rule_inventory("shuotong.wang",
                                                 [{"expression": "true"}])
     assert len(missing) == 3 and dups == []
+
+
+# ---- 2026-12-19 #45 住宅代理塞满判例：trip TTL 降档 + 挤出 tripwire 优先 ----
+
+def test_trip_ttl_seven_days(ip_ban):
+    """#45：trip 单发封禁 30→7 天——住宅代理判例三重代价（CGNAT 误伤窗/
+    黑名单塞满不自愈/留存无增量价值），重撞即重封、防线强度不变"""
+    assert ip_ban.TRIP_TTL == 7 * 24 * 3600
+    bans = ip_ban.trip_bans(
+        [("203.0.113.7", "/__trip", "Mozilla/5.0 Chrome/156.0", "403")])
+    assert bans["203.0.113.7/32"] == ("fingerprint-tripwire",
+                                      7 * 24 * 3600)
+
+
+def test_pick_eviction_tripwire_first_over_older_serious_ban(ip_ban):
+    """#45：attack（更早 until）与 tripwire（更晚 until）并存——挤 tripwire 保 attack。
+
+    塞满腾位打法的反制：垃圾 trip 段先出局，多轮行为验证的重封禁不被挤掉"""
+    now = 1000000
+    bans = {
+        "198.51.100.1/32": {"until": now + 2 * 86400, "banned_at": now,
+                            "reason": "attack-urls", "ttl": ip_ban.ATTACK_TTL},
+        "203.0.113.5/32": {"until": now + 6 * 86400, "banned_at": now,
+                           "reason": ip_ban.TRIP_REASON,
+                           "ttl": ip_ban.TRIP_TTL},
+    }
+    assert ip_ban.pick_eviction(bans) == "203.0.113.5/32"
+
+
+def test_pick_eviction_tripwire_pool_oldest_until(ip_ban):
+    """全 tripwire 池：池内按最早 until 出局（淘汰最久远的指纹封禁）"""
+    now = 1000000
+    bans = {
+        "203.0.113.5/32": {"until": now + 6 * 86400, "banned_at": now,
+                           "reason": ip_ban.TRIP_REASON, "ttl": 7 * 86400},
+        "203.0.113.6/32": {"until": now + 2 * 86400, "banned_at": now,
+                           "reason": ip_ban.TRIP_REASON, "ttl": 7 * 86400},
+    }
+    assert ip_ban.pick_eviction(bans) == "203.0.113.6/32"
+
+
+def test_pick_eviction_fallback_global_oldest(ip_ban):
+    """无 tripwire：回退全局最早 until（原容量语义不回归）"""
+    now = 1000000
+    bans = {
+        "198.51.100.1/32": {"until": now + 1 * 86400, "banned_at": now,
+                            "reason": "attack-urls", "ttl": 30 * 86400},
+        "198.51.100.2/32": {"until": now + 5 * 86400, "banned_at": now,
+                            "reason": "flood32", "ttl": 7 * 86400},
+    }
+    assert ip_ban.pick_eviction(bans) == "198.51.100.1/32"
+
+
+def test_trim_capacity_evicts_tripwire_first_in_order(ip_ban):
+    """超限反复挤出至 MAX_ENTRIES：tripwire 优先、池内最早到前，轨迹有序"""
+    now = 1000000
+    bans = {}
+    for i in range(ip_ban.MAX_ENTRIES - 1):        # 63 个 attack 封禁
+        bans["198.51.100.%d/32" % (i + 1)] = {
+            "until": now + (10 + i) * 86400, "banned_at": now,
+            "reason": "attack-urls", "ttl": ip_ban.ATTACK_TTL}
+    bans["203.0.113.5/32"] = {"until": now + 6 * 86400, "banned_at": now,
+                              "reason": ip_ban.TRIP_REASON, "ttl": 7 * 86400}
+    bans["203.0.113.6/32"] = {"until": now + 4 * 86400, "banned_at": now,
+                              "reason": ip_ban.TRIP_REASON, "ttl": 7 * 86400}
+    assert len(bans) == ip_ban.MAX_ENTRIES + 1
+    evicted = ip_ban.trim_capacity(bans)
+    assert len(bans) == ip_ban.MAX_ENTRIES
+    assert [c for c, _ in evicted] == ["203.0.113.6/32"]   # 只超 1 条：挤最早到期的 tripwire
+    assert "203.0.113.6/32" not in bans
+    assert len([c for c in bans if c.startswith("198.51.100.")]) == \
+        ip_ban.MAX_ENTRIES - 1
+    assert "203.0.113.5/32" in bans              # 重封禁全保
+
+
+def test_trim_capacity_noop_under_limit(ip_ban):
+    """未超限零挤出（空轨迹，调用方不发 TG）"""
+    now = 1000000
+    bans = {"198.51.100.%d/32" % i: {
+        "until": now + i * 86400, "banned_at": now,
+        "reason": "attack-urls", "ttl": ip_ban.ATTACK_TTL}
+        for i in range(5)}
+    assert ip_ban.trim_capacity(bans) == []
