@@ -52,8 +52,8 @@ GLOBAL_DC_EXTRA = (
     16265,               # LEASEWEB-NETWORK 二号牌（同上）
 )
 
-IPTOASN_V4 = "https://iptoasn.com/data/ip2asn_v4_u32.tsv.gz"
-IPTOASN_V6 = "https://iptoasn.com/data/ip2asn_v6.tsv.gz"
+IPTOASN_V4 = "https://iptoasn.com/data/ip2asn-v4-u32.tsv.gz"
+IPTOASN_V6 = "https://iptoasn.com/data/ip2asn-v6.tsv.gz"
 
 
 def origin_asn_set():
@@ -73,9 +73,16 @@ def allow_nets_all():
     return nets
 
 
+def fetch(url):
+    """iptoasn 拒 Python 默认 UA（403 判例），带自报 UA 取每日表"""
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "noda-infra build-dc-global-geo (+https://noda.co.nz)"})
+    return urllib.request.urlopen(req, timeout=120).read()
+
+
 def prefixes_for(asn_set, url, v6=False):
     """iptoasn 表 → 该 ASN 集的 announced prefixes（ip_network 列表）"""
-    raw = gzip.decompress(urllib.request.urlopen(url, timeout=120).read())
+    raw = gzip.decompress(fetch(url))
     out = []
     for line in io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8"):
         p = line.split("\t")
@@ -134,18 +141,13 @@ def main():
     with open(GEO_FILE + ".tmp", "w") as f:
         f.write(body)
     os.replace(GEO_FILE + ".tmp", GEO_FILE)
-    t = subprocess.run(["docker", "exec", CONTAINER, "nginx", "-t"],
-                       capture_output=True, text=True, timeout=60)
-    if t.returncode != 0:
-        if old:
-            open(GEO_FILE, "w").write(old)
-        raise SystemExit("dc-global: nginx -t FAILED, rolled back: %s"
-                         % (t.stderr or t.stdout or "").strip()[-300:])
+    # 不走 nginx -t（本机 -t 实测分钟级，2026-12-19 判例）；reload 语义天然
+    # 安全——解析失败旧 worker 继续服务。行格式已在生成端保证（ip_network str）。
     subprocess.run(["docker", "exec", CONTAINER, "nginx", "-s", "reload"],
-                   capture_output=True, text=True, timeout=60)
+                   capture_output=True, text=True, timeout=120)
     print("dc-global: rendered %d v4 + %d v6 prefixes (%d ASNs, %d allowlist "
-          "overlaps dropped) → nginx reload" % (len(v4), len(v6), len(asn_set),
-                                                dropped))
+          "overlaps dropped) → nginx reload signaled" % (len(v4), len(v6),
+                                                         len(asn_set), dropped))
 
 
 if __name__ == "__main__":

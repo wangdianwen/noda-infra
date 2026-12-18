@@ -2621,14 +2621,20 @@ ORIGIN_DC_FILE = ORIGIN_GEO_DIR + "/dc-global.geo"   # build-dc-global-geo.py �
 ORIGIN_CONTAINER = "noda-static-prod"
 
 
+_LAST_ORIGIN_RELOAD = [0]              # reload 限频（配置解析在本机为分钟级，见判例）
+
+
 def render_origin_blacklist(bans, log):
-    """黑名单镜像到源站 nginx geo include（变更才写 + nginx -t 过了才 reload）。
+    """黑名单镜像到源站 nginx geo include（变更才写 + reload 限频）。
 
     同一份 SAFETY 复核过的 bans 渲染 CIDR 条目——隧道侧 $remote_addr 只有
     内网地址（origin-gate 判例），客户端 IP 在 CF-Connecting-IP 头，geo 按
-    该头匹配；站主 IP 双保险二次剔除。nginx -t 失败回滚旧文件（旧名单继续
-    拦截）并 log；render/reload 异常不致命（主循环黑名单照常走 CF）。非 r4s
-    环境（无 geo 目录）静默跳过。reload 依赖 docker exec（host cron root）。"""
+    该头匹配；站主 IP 双保险二次剔除；每行过格式正则（数据错误在生成端拦截）。
+    **不走 nginx -t**：本机（弱 ARM + 2.7MB 重定向地图）-t 实测分钟级且多并发
+    相互挤压（2026-12-19 判例：4 并发 -t 各跑 4-8 分钟、基线配置同样慢）；
+    reload 语义天然安全——解析失败旧 worker 继续服务，新名单延迟一轮而已。
+    reload 限频 5 分钟（SIGHUP 期间新信号会排队丢失，风暴下限频防堆积）。
+    非 r4s 环境（无 ops-logs）静默跳过。"""
     parent = os.path.dirname(ORIGIN_GEO_DIR)
     if not os.path.isdir(parent):
         return                          # 非 r4s 部署环境（无 ops-logs）静默跳过
@@ -2646,21 +2652,23 @@ def render_origin_blacklist(bans, log):
                if os.path.exists(ORIGIN_GEO_FILE) else "")
         if old == body:
             return
+        for ln in body_lines:
+            if not re.match(r"^[0-9a-fA-F:.]+/\d{1,3} 1;$", ln):
+                log("origin-geo: BAD LINE dropped: %r" % ln)
+                return
         with open(ORIGIN_GEO_FILE + ".tmp", "w") as f:
             f.write(body)
         os.replace(ORIGIN_GEO_FILE + ".tmp", ORIGIN_GEO_FILE)
-        t = subprocess.run(["docker", "exec", ORIGIN_CONTAINER, "nginx", "-t"],
-                           capture_output=True, text=True, timeout=60)
-        if t.returncode != 0:
-            if old:
-                open(ORIGIN_GEO_FILE, "w").write(old)
-            log("origin-geo: nginx -t FAILED, rolled back (%s)"
-                % ((t.stderr or t.stdout or "").strip()[-200:]))
+        now = int(time.time())
+        if now - _LAST_ORIGIN_RELOAD[0] < 300:
+            log("origin-geo: file updated, reload deferred (rate-limit 5m)")
             return
+        _LAST_ORIGIN_RELOAD[0] = now
         subprocess.run(["docker", "exec", ORIGIN_CONTAINER,
                         "nginx", "-s", "reload"],
-                       capture_output=True, text=True, timeout=60)
-        log("origin-geo: mirrored %d bans → nginx reload" % len(body_lines))
+                       capture_output=True, text=True, timeout=120)
+        log("origin-geo: mirrored %d bans → nginx reload signaled"
+            % len(body_lines))
     except Exception as e:
         log("origin-geo: render/reload failed (non-fatal): %s" % e)
 
