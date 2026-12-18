@@ -2856,6 +2856,8 @@ def main():
     # #37 洪水前科档案：cidr→上次洪水封禁 epoch（老 state 无 history 键自动补）
     flood_history = state.setdefault("history", {})
     exempts = state.setdefault("exempts", {})
+    offenses = state.setdefault("offenses", {})
+    permanent = state.setdefault("permanent", {})
     win_secs = max(now - since, 1)
     floor_th = flood_tier_threshold(1, 0, win_secs)  # 严档=最低档，预滤下限
     for ip, st in window_ip_stats.items():
@@ -2960,9 +2962,7 @@ def main():
     # 白名单防误伤闸：含站主 IP / 与官方爬虫段或 ALLOW_CIDRS 交集 → 拒绝
     apply_safety(proposals)
 
-    offenses = state.setdefault("offenses", {})
-    permanent = state.setdefault("permanent", {})
-    new_bans = []
+    new_bans = []   # offenses/permanent 已在洪水段头部初始化
     for cidr, (reason, ttl) in proposals.items():
         bans[cidr] = {"until": now + ttl, "banned_at": now,
                       "reason": reason, "ttl": ttl}
