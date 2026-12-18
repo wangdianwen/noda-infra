@@ -529,7 +529,7 @@ NEXT_PUBLIC_NEARBY_SITE_URL=https://noda.co.nz
 --build-arg
 NEXT_PUBLIC_ADSENSE_ENABLED=true
 --build-arg
-NEXT_PUBLIC_ADSENSE_MANUAL_SLOTS=false
+NEXT_PUBLIC_ADSENSE_MANUAL_SLOTS=true
 ARGS
 }
 
@@ -2541,12 +2541,13 @@ _static_product_config()
         nearby)
             # 9 个 HTML + 图片/字体资产 ≈ 200 对象量级；阈值 60；sitemap.xml 由 nearbyapi 出
             export NEXT_PUBLIC_GA4_NEARBY_ID=G-58CDREDT81
-            # 广告两层开关（2026-12-18 业主拍板纯 Google 自动投放）——LAYER=static
+            # 广告两层开关（2026-12-18 晚业主拍板：Auto ads 体验差，回退手动位模式
+            # ——Auto ads/Auto optimise 后台关闭，手动位回归）——LAYER=static
             # 是宿主侧导出（无运行时 env），与镜像构建 --build-arg 并行双写防漂移
-            #（同 GA4 手法）：ENABLED=true 重开 loader（Auto ads 注入通道）；
-            # MANUAL_SLOTS=false 手动位停用（消除与 Auto ads 重复投放）
+            #（同 GA4 手法）：ENABLED=true loader 常开（手动位服务通道）；
+            # MANUAL_SLOTS=true 手动位回归（4 单元）
             export NEXT_PUBLIC_ADSENSE_ENABLED=true
-            export NEXT_PUBLIC_ADSENSE_MANUAL_SLOTS=false
+            export NEXT_PUBLIC_ADSENSE_MANUAL_SLOTS=true
             STATIC_WEB_DIR="nearby/web"; STATIC_SENTINEL="out/en.html";      STATIC_MIN_OBJS=60 ;;
         comment)
             # admin 占位页（阈值 20；API 由 Go commentapi 承接）
