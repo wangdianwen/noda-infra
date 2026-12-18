@@ -63,7 +63,8 @@ Mac 版的同契约平移：管线只认两个接口，不变——
     python wiki_fetch.py --dry-run           # 只拉队列看深度，不取页、不上送
     python wiki_fetch.py --probe <url>       # 单页试取：看能否取到正文，不上送
 
-退出码：0 正常结束（含队列为空）；1 接口不可用 / 意外错误；2 令牌问题（该停就停）；
+退出码：0 正常结束（至少取回一些页；队列为空 / dry-run 同为 0）；1 接口不可用 / 意外
+错误 / 整轮没有取回任何页（含全部页取页失败，issue #715 同型）；2 令牌问题（该停就停）；
 3 仅 --probe：取到的是挑战页 / 取页失败。
 """
 
@@ -496,14 +497,22 @@ class RunSummary:
     gone: int = 0
     fetch_error: int = 0
     api_error: int = 0  # 上送没成功（4xx / 5xx / 超时）；工具侧记失败、不重发
+    # 单页异常崩溃（issue #715 同型）：逐页护栏接住后记台账继续；崩溃页也算取页失败
+    # （fetch_error 含 crashed），台账单列供审计。
+    crashed: int = 0
+    crashed_pages: list[dict[str, str]] = field(default_factory=list)  # {"url","error"}：错误类 = 异常类名
     outcomes: dict[str, int] = field(default_factory=dict)
 
     def line(self) -> str:
-        return (
+        base = (
             f"本轮 {self.items} 条：取到并上送 {self.fetched}，挑战页 {self.challenge}，"
-            f"源页下线 {self.gone}，取页失败 {self.fetch_error}，上送失败 {self.api_error}；"
+            f"源页下线 {self.gone}，取页失败 {self.fetch_error}，单页崩溃 {self.crashed}，"
+            f"上送失败 {self.api_error}；"
             f"卡结局 {json.dumps(self.outcomes, ensure_ascii=False, sort_keys=True)}"
         )
+        if self.crashed_pages:
+            base += f"；崩溃页 {json.dumps(self.crashed_pages, ensure_ascii=False, sort_keys=True)}"
+        return base
 
 
 class JsonlLog:
@@ -659,6 +668,10 @@ def process_items(
     gaps 缺省退化位（不读 robots，全部 2s）；生产入口 main() 传 robots_gaps()
     （#712）。每主机首条落一行 robots-gap 日志：声明值 crawlDelay + 生效值 gap
     （AC② 可观测；同主机后续页不重复记）。
+
+    取页器抛异常（如 SPA 二次导航打断 evaluate 的「Execution context was destroyed」，
+    issue #715 同型）只废掉那一页：记台账（url + 错误类）、按取页失败上报服务端，
+    继续下一页。
     """
     summary = RunSummary(items=len(items))
     last_nav: dict[str, float] = {}
@@ -672,7 +685,16 @@ def process_items(
         wait_for_host(host, last_nav, gap=gap, clock=clock, sleep=sleep)
         started = clock()
         last_nav[host] = started
-        got = fetcher.fetch(url)
+        try:
+            got = fetcher.fetch(url)
+        except Exception as e:  # noqa: BLE001 - 单页护栏（#715 同型）：一页崩，整轮不崩
+            summary.crashed += 1
+            summary.crashed_pages.append({"url": url, "error": type(e).__name__})
+            log.write(
+                event="item", url=url, host=host, purpose=purpose, outcome="crashed",
+                detail=f"{type(e).__name__}: {str(e)[:200]}", ms=int((clock() - started) * 1000),
+            )
+            got = PageFetch(error="error", detail=f"crashed {type(e).__name__}")
         if got.error:
             payload: dict[str, Any] = {"url": url, "purpose": purpose, "error": got.error}
         else:
@@ -817,7 +839,9 @@ def main(argv: list[str] | None = None) -> int:
         print(f"令牌错误，本轮中止：{e}", file=sys.stderr)
         return 2
     print(summary.line())
-    return 0
+    # issue #715 同型：整轮成功语义 = 至少取回一些页。单页崩溃不崩轮；但一页都没取回
+    # （全崩 / 全 challenge / 全 gone / 全上送失败）时以非零退出，让调度面看见。
+    return 0 if summary.fetched > 0 else 1
 
 
 if __name__ == "__main__":

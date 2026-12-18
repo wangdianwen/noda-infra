@@ -927,3 +927,153 @@ def test_main_wires_robots_gaps_into_the_run(api_factory, tmp_path, monkeypatch)
     assert wf.main(["--limit", "1"]) == 0  # 单条首页：不触发任何 sleep
     rows = [json.loads(l) for l in (Path(tmp_path) / "run.log").read_text().splitlines()]
     assert any(r.get("event") == "robots-gap" and r.get("gap") == 60.0 for r in rows)
+
+
+# ---------- 单页护栏（issue #715 同型：noda-apps ops/wiki-fetch 已落，此处对齐） ----------
+
+
+class ExecutionContextDestroyed(Exception):
+    """模拟 SPA 二次导航打断 page.evaluate 时从取页器冒出的异常（issue #715）。"""
+
+
+class CrashyFetcher(FakeFetcher):
+    """指定 url 一律崩（提取被打断），其余页照常吐预设结果。"""
+
+    def __init__(self, results: list[wf.PageFetch], crash_url: str, exc: Exception):
+        super().__init__(results)
+        self.crash_url = crash_url
+        self.exc = exc
+
+    def fetch(self, url: str) -> wf.PageFetch:
+        self.calls.append(url)
+        if url == self.crash_url:
+            raise self.exc
+        return self.results.pop(0)
+
+
+class AllCrashFetcher:
+    """每一页都崩的取页假件（整轮全失败的极端面）。"""
+
+    def __init__(self, exc: Exception):
+        self.exc = exc
+        self.calls: list[str] = []
+
+    def __enter__(self) -> "AllCrashFetcher":
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+    def fetch(self, url: str) -> wf.PageFetch:
+        self.calls.append(url)
+        raise self.exc
+
+
+CRASH_MSG = "Execution context was destroyed, most likely because of a navigation"
+
+
+def test_single_page_crash_does_not_kill_the_round(api_factory, tmp_path):
+    # SPA 二次导航打断提取：只废掉那一页，其余页照常取回、上送
+    api = api_factory([])
+    crash_url = item(2)["url"]
+    fx = CrashyFetcher([ok(), ok()], crash_url, ExecutionContextDestroyed(CRASH_MSG))
+    summary, _ = run([item(1), item(2), item(3)], api, fx, tmp_path)
+    assert fx.calls == [i["url"] for i in [item(1), item(2), item(3)]]  # 崩了也继续下一页
+    assert summary.fetched == 2
+    assert summary.crashed == 1
+    # 崩溃页按取页失败上报服务端（error="error"，服务端照常收到并退避），不吞掉
+    posts = api.posts()
+    assert len(posts) == 3
+    assert posts[1] == {"url": crash_url, "purpose": "new", "error": "error"}
+    assert summary.outcomes.get("reported:error") == 1
+
+
+def test_spa_crash_is_contained_in_browser_fetcher_fetch_loop(api_factory, tmp_path, monkeypatch):
+    # 走真实 BrowserFetcher.fetch + 假 page：evaluate 中途抛异常冒泡出 fetch，被逐页护栏接住。
+    # infra 版 fetch 面：goto 前有 _set_ua_for、goto 后有 wait_for_render——前者手动铺内部
+    # 状态（stub_fetcher 同款），后者按既有桩惯例 monkeypatch 掉。
+    api = api_factory([])
+
+    class CrashyStubPage(StubPage):
+        """evaluate 阶段在指定页崩（SPA 二次导航打断）。"""
+
+        def __init__(self, events: list[tuple[str, str]], crash_url: str):
+            super().__init__(events)
+            self.crash_url = crash_url
+            self.current = ""
+
+        def goto(self, url: str, wait_until: str = "load", timeout: int = 0) -> FakeResp:
+            self.current = url
+            return super().goto(url, wait_until, timeout)
+
+        def evaluate(self, js: str) -> str:
+            if self.current == self.crash_url:
+                raise ExecutionContextDestroyed(CRASH_MSG)
+            return super().evaluate(js)
+
+    events: list[tuple[str, str]] = []
+    fx = wf.BrowserFetcher(profile_dir=Path("/tmp/wiki-fetch-stub"))
+    fx._native_ua = NATIVE_UA
+    fx._cdp = FakeCdp(events)
+    fx._page = CrashyStubPage(events, item(2)["url"])
+    fx._applied_ua = wf.DEFAULT_UA
+    monkeypatch.setattr(wf, "wait_for_render", lambda page, **kw: None)
+    summary, _ = run([item(1), item(2), item(3)], api, fx, tmp_path)
+    assert summary.fetched == 2
+    assert summary.crashed == 1
+    assert [p["url"] for p in api.posts()] == [i["url"] for i in [item(1), item(2), item(3)]]
+
+
+def test_crash_ledger_lands_in_report(api_factory, tmp_path):
+    # 失败页清单可审计：台账（url + 错误类 + 计数）进 summary 行与运行日志
+    api = api_factory([])
+    crash_url = item(2)["url"]
+    fx = CrashyFetcher([ok(), ok()], crash_url, ExecutionContextDestroyed(CRASH_MSG))
+    summary, log = run([item(1), item(2), item(3)], api, fx, tmp_path)
+    assert summary.crashed_pages == [{"url": crash_url, "error": "ExecutionContextDestroyed"}]
+    line = summary.line()
+    assert "单页崩溃 1" in line
+    assert crash_url in line and "ExecutionContextDestroyed" in line
+    rows = [json.loads(x) for x in log.path.read_text(encoding="utf-8").splitlines()]
+    crashed_rows = [r for r in rows if r.get("outcome") == "crashed"]
+    assert len(crashed_rows) == 1
+    assert crashed_rows[0]["url"] == crash_url
+    assert "ExecutionContextDestroyed" in crashed_rows[0]["detail"]
+    assert set(crashed_rows[0]) <= wf.LOG_KEYS  # 日志纪律：崩了也不许把正文带出来
+    summary_rows = [r for r in rows if r["event"] == "summary"]
+    assert crash_url in summary_rows[-1]["summary"]
+
+
+def test_all_pages_crash_counts_every_page(api_factory, tmp_path):
+    api = api_factory([])
+    fx = AllCrashFetcher(ExecutionContextDestroyed(CRASH_MSG))
+    summary, _ = run([item(1), item(2)], api, fx, tmp_path)
+    assert summary.fetched == 0
+    assert summary.crashed == 2
+    assert [e["url"] for e in summary.crashed_pages] == [item(1)["url"], item(2)["url"]]
+    assert len(api.posts()) == 2  # 每一页的失败都上报了服务端
+
+
+def test_main_all_pages_crash_exits_nonzero(api_factory, tmp_path, monkeypatch):
+    # 整轮成功语义 = 至少取回一些页；全崩时非零退出，让调度面看见。
+    # 两页分属不同主机：不触发真实 2s 间隔 sleep。
+    api = api_factory([item(1), item(2, host="netsafe.org.nz")])
+    monkeypatch.setenv("WIKI_FETCH_TOKEN", "sekrit")
+    monkeypatch.setenv("NODA_API_BASE", api.base)
+    monkeypatch.setenv("WIKI_FETCH_LOG", str(Path(tmp_path) / "run.log"))
+    monkeypatch.setattr(wf, "BrowserFetcher", lambda *a, **k: AllCrashFetcher(ExecutionContextDestroyed(CRASH_MSG)))
+    monkeypatch.setattr(wf, "robots_gaps", lambda: wf.HostGaps())
+    assert wf.main(["--limit", "2"]) != 0
+
+
+def test_main_partial_crash_still_exits_zero(api_factory, tmp_path, monkeypatch):
+    # 部分失败仍算整轮成功：崩一页、取回一页 → exit 0
+    api = api_factory([item(1), item(2, host="netsafe.org.nz")])
+    monkeypatch.setenv("WIKI_FETCH_TOKEN", "sekrit")
+    monkeypatch.setenv("NODA_API_BASE", api.base)
+    monkeypatch.setenv("WIKI_FETCH_LOG", str(Path(tmp_path) / "run.log"))
+    monkeypatch.setattr(wf, "BrowserFetcher", lambda *a, **k: CrashyFetcher([ok()], item(1)["url"], ExecutionContextDestroyed(CRASH_MSG)))
+    monkeypatch.setattr(wf, "robots_gaps", lambda: wf.HostGaps())
+    assert wf.main(["--limit", "2"]) == 0
+    assert api.posts()[0] == {"url": item(1)["url"], "purpose": "new", "error": "error"}
+    assert len(api.posts()) == 2
