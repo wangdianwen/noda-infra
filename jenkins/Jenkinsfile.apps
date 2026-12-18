@@ -71,7 +71,7 @@ pipeline {
     parameters {
         choice(
             name: 'PRODUCT',
-            choices: ['www', 'admin', 'nearby', 'auth', 'comment'],
+            choices: ['nearby', 'admin', 'auth', 'comment'],
             description: '选择要发布的产品（必选其一，无 all）：www 官网 / admin 管理后台 / nearby（=apex noda.co.nz）/ auth 认证 / comment 评论。class 已随 2026-10-25 下线摘除（noda-apps #46）；liuyao/snagme 2026-10-10 清算摘除。后端 Go 测试只跑对应产品模块 + common'
         )
         choice(
