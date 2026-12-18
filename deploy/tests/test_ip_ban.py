@@ -257,6 +257,42 @@ def test_dc_expression_nz_batch_in_abuse_branch(ip_ban):
     assert len(expr) < 4096
 
 
+def test_dc_asns_cover_au_datacenter_batch(ip_ban):
+    """2026-12-19 AU 机房批：2897 AU ASN → 关键词初筛 165 → 逐 org 复核 112
+    入列（edge 60 进滥用分支，origin-only 55 走 nginx 源站层）。裁定：AS133480
+    5GN 主牌（NBN 零售宽带混合体）整 ASN 不封——整封误伤真实 AU 访客，涉事段
+    103.76.164.0/24 按 origin 层段级封禁；纯 hosting 牌照封"""
+    assert len(ip_ban.AU_DC_ASNS) == 115
+    assert len(ip_ban.AU_DC_ASNS_EDGE) == 60
+    assert set(ip_ban.AU_DC_ASNS_EDGE) <= set(ip_ban.AU_DC_ASNS)
+    assert 38880 in ip_ban.DATACENTER_ASNS         # Micron21 Datacentre（edge）
+    assert 9667 in ip_ban.DATACENTER_ASNS          # Hostworks（5GN hosting 牌）
+    assert 133120 in ip_ban.DATACENTER_ASNS        # Hosted Network（5GN hosting 牌）
+    assert 137486 in ip_ban.DATACENTER_ASNS        # Canberra Data Centres
+    assert 152699 in ip_ban.DATACENTER_ASNS        # Shockbyte
+    assert 63934 not in ip_ban.DATACENTER_ASNS     # DEDAUS 二号（origin-only）
+    # 消费 ISP / 误中面不得混入
+    assert 133480 not in ip_ban.DATACENTER_ASNS    # 5GN 主牌（NBN 零售混合体）
+    assert 4739 not in ip_ban.DATACENTER_ASNS      # Internode（消费 ISP）
+    assert 38020 not in ip_ban.DATACENTER_ASNS     # Star Track（物流，track 误中）
+    assert 55819 not in ip_ban.DATACENTER_ASNS     # Campaign Monitor（SaaS）
+    assert 23686 not in ip_ban.DATACENTER_ASNS     # Equinix Melbourne（IX 面）
+    assert 132492 not in ip_ban.DATACENTER_ASNS    # ARTC（铁路）
+
+
+def test_dc_expression_au_batch_persist_worst_case_length_guard(ip_ban):
+    """AU edge 60 ASN 挤占后，表达式 + persist 满载最坏（26 条 v6 /64）仍低于
+    4096-200=3896 防线；MAX_ENTRIES=140 为脚本容量帽（非 CF 限，CF 真约束是
+    表达式 4096 字符）"""
+    assert ip_ban.MAX_ENTRIES == 140
+    worst_v6 = ["2406:5a00:%04x:7300::/64" % i
+                for i in range(ip_ban.MAX_PERSIST_LIST)]
+    assert len(worst_v6) == ip_ban.MAX_PERSIST_LIST == 26
+    expr = ip_ban.build_dc_expression(ip_ban.parse_cidrs(""),
+                                      persist_cidrs=worst_v6)
+    assert len(expr) < 3896
+
+
 def test_dc_expression_dead_hosts_clause(ip_ban):
     """死站收口第三分支（2026-11-19 攻击判例）：liuyao/snagme 整 host block——
     挑战盲区入口（geo-challenge 只盖 admin 非 NZ + apex/www 非 NZ/AU/TW）
@@ -1009,7 +1045,7 @@ def test_abuse_and_cloud_asns_partition(ip_ban):
     11-19 HK 机房批 216（用户裁定）+11-19 attack-urls 判例批 48090
     +11-22 姊妹 ASN 批 396356/207990+12-19 NZ 机房批 24（用户裁定），
     无交集无遗漏"""
-    assert len(ip_ban.ABUSE_ASNS) == 261 and len(ip_ban.CLOUD_ASNS) == 13
+    assert len(ip_ban.ABUSE_ASNS) == 321 and len(ip_ban.CLOUD_ASNS) == 13  # 261 + AU edge 60
     assert set(ip_ban.ABUSE_ASNS) & set(ip_ban.CLOUD_ASNS) == set()
     assert set(ip_ban.DATACENTER_ASNS) == set(ip_ban.ABUSE_ASNS) | set(ip_ban.CLOUD_ASNS)
     # 10-26 批回归锁:GA 溯源定案的 11 家不得缺失,大云 13 家不得误挪

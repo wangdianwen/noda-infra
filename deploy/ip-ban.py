@@ -185,6 +185,22 @@ OAI-SearchBot UA 仍按伪装计 bot、撞哨兵照封。
   黑名单清空后孤儿观察窗对回流 IP 连环误报「封禁未生效」（TG 刷屏），
   cidr 出 bans 即出观察窗。
 
+2026-12-19 AU 机房批 + 黑名单扩容（业主裁定「AU 机房也封 + MAX_ENTRIES 64→140」）：
+- AU 批：APNIC delegated 2897 AU ASN 全量 Team Cymru + 关键词初筛 165 + 逐 org
+  复核 112 入列（edge 子集 60 进滥用分支，origin-only 52 走 nginx 源站层）。
+  排除面同 HK/NZ 纪律：消费 ISP（Internode/OneWiFi）、铁路物流 track/camp 误中
+  （VICTRACK/ARTC/STARTRACK/ARC/Wellcamp）、学校（PLC）、协会（WAIA）、SaaS
+  （Campaign Monitor）、transit-IX（Equinix 全牌/ATT NBE/TransitCo）、通信云
+  （CloudCall/Cloud Nine/Cloudoip/Cloud Connect）、信息不足（AI Infrastructure
+  系/Security Shift/Cloud Motion）。裁定：AS133480 5GN 主牌整 ASN 不封（NBN
+  零售宽带混合体，整封误伤真实 AU 访客），涉事段 103.76.164.0/24 按 origin
+  层段级封禁（查询库标 Data Center/Transit，业主 WhatsApp 截图）；其纯 hosting
+  牌 AS9667 Hostworks / AS133120 Hosted Network 照封。
+- MAX_ENTRIES 64→140：64 是本脚本保守帽非 CF 限；表达式实测 64 条 1190 字符，
+  140 条最坏 IPv6 混合 ~3670 < 4096——吸收 62 出口/日波峰不挤出真封禁。
+- MAX_PERSIST_LIST 40→26 重定容：AU edge +60 ASN 挤占后 persist v6 满载最坏
+  3887 < 3896（4096-200 防线）；生产实况 4/40 收紧零痛感。
+
 2026-12-19 紧急全站挑战（#46 业主拍板「被集中攻击时 NZ 页也要 challenge」）：
 geo-challenge 规则条款可切换紧急形态——挑战 zone 全部流量（NZ/AU/TW、admin、
 全部主机名），豁免仅 IP 真值（cf.client.bot/Google 15169+396982+官方段/Ahrefs
@@ -248,10 +264,11 @@ PERSIST_MIN_REQS = 40                # 累计请求下限：真人日访 1-3 条
                                     # 上下文整页冷加载 45+ 条，4 天即 ~180（2026-10-25
                                     # 三出口实测：_next×89+geo.json×3+graphql×9）
 MAX_PERSIST_TRACK = 3000             # 档案容量（按 last 裁最旧）
-MAX_PERSIST_LIST = 40                # 名单上限：与 dc 规则共用 4095 字符表达式须留余量
-                                     # （48→40，2026-12-19 NZ 机房批 +24 ASN 挤占表达式
-                                     # 161 字符后按 persist 满载最坏情形重定容；生产
-                                     # 实况 4/48，收紧零痛感）
+MAX_PERSIST_LIST = 26                # 名单上限：与 dc 规则共用 4095 字符表达式须留余量
+                                     # （40→26，2026-12-19 AU 机房批 +60 ASN ≈390 字符
+                                     #  挤占后按 persist 最坏 26 字符/条 v6 /64 满载重定容：
+                                     #  新基线 ≈3211 + 26×26=676 = 3887 < 3896 防线；
+                                     #  生产实况 4/40，收紧零痛感）
                                     # （CF 单规则表达式 4095 字符；Free 版自定义
                                     #  规则上限 5 条，2026-10-25 实测 "6 out of 5"）。
                                     # 2026-11-19 HK 机房批 216 ASN 后 80→48 重平衡：
@@ -606,6 +623,66 @@ ABUSE_ASNS = (
     140872,         # CATALYSTCLOUD-AS-AP - Catalyst Cloud（NZ 公有云）
     151612,         # HOSTPERL-AS-AP - HOSTPERL
 )
+# ---- 2026-12-19 AU 机房批（业主裁定「AU 机房也封 + 全世界机房 origin 层封，
+# SEO/GEO 豁免」；对照 11-19 HK 批 / 12-19 NZ 批）----
+# 方法论：APNIC delegated 2897 个 AU ASN 全量 Team Cymru 实锤 org + 机房关键词
+# 初筛 165 + 逐 org 复核（排除消费 ISP Internode/OneWiFi、铁路物流 VICTRACK/
+# ARTC/STARTRACK/ARC「track/camp」误中、Presbyterian 学校、WAIA 协会、Campaign
+# Monitor SaaS、Equinix/ATT transit-IX 面、CloudCall 通信云、信息不足者），
+# 112 个入列。裁定：
+# - AS133480（5GN 主牌）**整 ASN 不封**：混合体（NBN 零售宽带+Hostworks 机房），
+#   整封误伤真实 AU 访客；其涉事段 103.76.164.0/24 按 origin 层段级封禁
+#   （查询库标 Data Center/Transit，WhatsApp 截图业主提供）。
+# - AS9667 Hostworks / AS133120 Hosted Network（5GN 系纯 hosting 牌）入列。
+# 表达式预算：edge 子集 60 ASN（≈+390 字符）+ MAX_PERSIST_LIST 40→26 重定容
+# （persist 最坏 26 字符/条 v6 /64 满载 676 + 新基线 ≈3211 = 3887 < 3896
+#  4096-200 防线）；origin-only 余量走 nginx 源站层全量封禁（AU_DC_ASNS 全集）。
+AU_DC_ASNS = (
+    4851, 9290, 9297, 7551, 7628,   # Host Networks/GoHosting/Colocity/Cloud Central/CorpCloud
+    9280, 132324, 134061, 56225,    # Servers Australia（四牌）
+    58940, 63934, 133100, 133215,   # Dedicated Servers Australia（四牌）
+    45425, 24238,                   # Dedicated Servers Sydney/Brisbane
+    131229, 133521, 135107,         # CheapDedicated/Unmetered Servers/Cloud Servers AU
+    38880, 132002,                  # Micron21 Datacentre（双牌）
+    137486, 55539, 55795, 45653,    # Canberra DC/AMC DC/Verb DC/aCure Perth
+    139703, 151831, 140736,         # STACK Infrastructure（双牌）/Edge DC
+    9667, 133120,                   # Hostworks/Hosted Network（5GN 系 hosting 牌）
+    18020, 38544, 55803,            # Hostopia（三牌）
+    56038, 55884, 55359, 55752,     # RackCorp/OrionVM/Fluccs/Cloud Plus
+    45261, 140576, 152699, 45481,   # Oz-Serv/VPSBlocks/Shockbyte/DigitalSense
+    24220, 135302, 136405, 150121,  # Hostcentral/CloudSigma/Virtustream/Tasmanian Colo
+    133765, 140885,                 # FadedServers（双牌）
+    56106, 45152, 139337, 139207,   # ZoneNetworks（双牌）/Ozhosting/Serverworld
+    139736, 147015, 151417, 152650, # Apexhost/Click Host/Zen Hosting/IT Pros
+    154126, 149427, 142617, 154167, # Cloudize/C&M Hosting/Rackdog/Rackmill
+    146958, 149485, 142630, 152882, # MonoCloud（双牌）/ZenByte（双牌）
+    45819, 23670, 23747, 23758,     # SONET Colocation/Host DC/Intelligent IP/KRS
+    23867, 24469, 38284, 45426,     # ATWWW/Net Quadrant/EcoHost/VELHOST
+    45444, 45584, 45887, 58922,     # Sempernet/Surrender Online/GPLHost/Fujifilm Microchannel
+    58928, 58979, 59356,            # Cloud365/Cloud Registry/VMCentral
+    131214, 131316, 132127, 132798, # Interact Hosting/SLNET/Cloud People/Cloud IT
+    133143, 133525, 133538, 133749, # Medihost/Servermule/Hypernode/Solnode
+    133960, 134223, 134689, 134830, # Hostone/7Cloud/Jaix Cloud/Host Universal
+    136510, 136557, 136582, 136603, # Streamline/Host Universal 二号/Liftup/CloudLoop
+    137455, 137474, 138021, 138445, # Sovereign Cloud/Pronto Cloud/DET-IO/Lightspeed
+    138592, 139037, 139214, 139645, # Private Data Clouds/Cloud Terra/Cloud4x/Server Cat
+    139873, 141036, 141743, 142596, # Host Tel/Cloudband/Stripe Hosting/Cloudtronics
+    149654, 153475, 153590,         # Megahost/Spiderweb Cloud/JCR Hosting
+    154573, 17473, 139360,          # Onhosted/emPOWER E2-Cloud（双牌）
+    18236, 23608, 24447,            # Bytecard（三牌）
+    45454,                          # WEB24 Virtual & Dedicated hosting
+)
+AU_DC_ASNS_EDGE = frozenset((
+    9280, 58940, 45425, 24238, 131229, 133521, 38880, 137486, 139703, 140736,
+    9667, 133120, 18020, 56038, 55884, 55359, 55752, 45261, 140576, 152699,
+    45481, 24220, 135302, 136405, 150121, 133765, 56106, 139337, 139207,
+    139736, 147015, 151417, 152650, 154126, 149427, 142617, 154167, 146958,
+    45819, 23670, 55795, 55539, 45653, 4851, 7551, 7628, 9290, 9297, 17473,
+    18236, 23747, 23758, 24469, 38284, 45454, 45444, 58922, 59356, 135107,
+    152882,
+))
+ABUSE_ASNS = ABUSE_ASNS + tuple(
+    a for a in AU_DC_ASNS if a in AU_DC_ASNS_EDGE)
 # 大云 ASN：保留 UA 自报家门豁免——GEO/SEO 爬虫实证全在此（GPTBot/ChatGPT-User/
 # OAI-SearchBot 全 Azure、Amazonbot/PerplexityBot 全 AWS、AhrefsBot 主力 OVH、
 # Bravebot Hetzner；Anthropic 无公开清单按大云对待）。搬到大云+伪造 bot UA+低速率
@@ -1323,7 +1400,9 @@ BROWSER_EXEMPT_WINDOW = 24 * 3600            # 豁免记账窗（满帽 24h 后�
 MAX_EXEMPT_TRACK = 500                       # 豁免记账容量（按最近活动裁最旧）
 ATTACK_MIN = 5                               # 攻击 URL 命中下限（6h 滚动窗内按源 IP）
 ATTACK_TTL = 30 * 24 * 3600                  # 攻击型封禁 30 天
-MAX_ENTRIES = 64                             # 黑名单容量上限
+MAX_ENTRIES = 140                            # 黑名单容量上限（2026-12-19 64→140 业主裁定：
+                                             #  表达式实测 64 条 1190 字符，140 条最坏
+                                             #  IPv6 混合 ~3670 < 4096；吸收 62 出口/日波）
 MAX_TRACKS = 500                             # 最多跟踪 /24 数
 MAX_EVENTS_PER_TRACK = 400                   # 每 /24 最多保留事件数
 MAX_FLOOD_HISTORY = 500                      # #37 洪水前科档案（state.history）容量上限
