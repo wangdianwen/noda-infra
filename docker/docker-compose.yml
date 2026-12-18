@@ -11,7 +11,7 @@ services:
   # PostgreSQL 数据库
   # ----------------------------------------
   postgres:
-    image: postgres:17.9
+    image: postgres:17.12
     container_name: noda-infra-postgres-prod
     labels:
       - "noda.service-group=infra"

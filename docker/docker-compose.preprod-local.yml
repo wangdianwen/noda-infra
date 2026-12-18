@@ -18,7 +18,7 @@ name: preprod
 
 services:
   postgres:
-    image: postgres:17.9
+    image: postgres:17.12
     container_name: preprod-postgres
     restart: unless-stopped
     # issue#25 stale lock 自愈（2026-12-01 postmaster.pid/.s.PGSQL.*.lock 空文件
