@@ -2277,8 +2277,9 @@ pipeline_backup_database()
 
         log_info "部署前备份（r4s）: $service -> $backup_file"
 
+        # #47：timeout=90 → exec 1800s（2026-12-19 判例：420MB 库在同盘并发重 I/O 下 600s 被杀）
         remote_docker_exec "noda-infra-postgres-prod" \
-            "pg_dumpall -U postgres --clean --if-exists | gzip > ${backup_file}"
+            "pg_dumpall -U postgres --clean --if-exists | gzip > ${backup_file}" 90
 
         # 验证备份文件大小 > 1KB（在 r4s 上检查）
         local file_size
