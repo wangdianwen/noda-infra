@@ -2685,7 +2685,10 @@ def render_origin_blacklist(bans, permanent, log, state):
         perm_old = (open(ORIGIN_PERM_FILE).read()
                     if os.path.exists(ORIGIN_PERM_FILE) else "")
         if old == body and perm_old == perm_body:
-            return
+            if state.get("origin_reload_pending"):
+                log("origin-geo: files unchanged, retrying lost reload")
+            else:
+                return
         for ln in body_lines + perm_lines:
             if not re.match(r"^[0-9a-fA-F:.]+/\d{1,3} 1;$", ln):
                 log("origin-geo: BAD LINE dropped: %r" % ln)
@@ -2703,9 +2706,16 @@ def render_origin_blacklist(bans, permanent, log, state):
             log("origin-geo: file updated, reload deferred (rate-limit 5m)")
             return
         state["last_origin_reload"] = now   # 落 state：cron 每分钟新进程，内存变量会归零
-        subprocess.run(["docker", "exec", ORIGIN_CONTAINER,
-                        "nginx", "-s", "reload"],
-                       capture_output=True, text=True, timeout=120)
+        try:
+            subprocess.run(["docker", "exec", ORIGIN_CONTAINER,
+                            "nginx", "-s", "reload"],
+                           capture_output=True, text=True, timeout=120)
+            state["origin_reload_pending"] = False
+        except Exception:
+            # exec 通道争用超时（2026-12-19 判例）：信号可能已送达也可能丢失，
+            # 文件已落盘变更检测不会再触发——置 pending 下轮强制补发 reload
+            state["origin_reload_pending"] = True
+            raise
         log("origin-geo: mirrored %d bans + %d permanent → nginx reload "
             "signaled" % (len(body_lines), len(perm_lines)))
     except Exception as e:
