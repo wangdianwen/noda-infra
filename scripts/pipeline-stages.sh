@@ -2621,6 +2621,20 @@ pipeline_sync_zh_longtail_map()
         fi
     fi
 
+    # 内容哈希跳过（#708 性能批，2026-12-19）：conf 逐字节与线上一致 → 整段
+    # nginx 舞蹈免掉。实测：nginx -t（r4s 大 map 解析）143s + reload 128s
+    # ≈ 4.5m/班（#1973 Deploy Prod 实证），而 conf 数据源已升级为构建期决策
+    # 清单（noda-apps #708）——富化面不变时逐字节相同，多数班次可跳。
+    # 判定 = 远端文件 sha256 == 本地 sha256；远端缺失/读数失败 = 不跳（fail
+    # ——safe，宁走全流程勿错跳）。
+    local _map_local_sha _map_remote_sha
+    _map_local_sha=$(shasum -a 256 "$src" | awk '{print $1}')
+    _map_remote_sha=$(remote_exec "sha256sum '$dst' 2>/dev/null | awk '{print \$1}'" 30 2>/dev/null | tr -d '[:space:]')
+    if [ -n "$_map_remote_sha" ] && [ "$_map_remote_sha" = "$_map_local_sha" ]; then
+        log_success "zh 长尾 map 内容未变更（sha=${_map_local_sha:0:12}…），跳过 put/nginx -t/reload（#708）"
+        return 0
+    fi
+
     remote_exec "mkdir -p $dst_dir" || return 1
     remote_put_file "$src" "$dst.new" || return 1
     remote_exec "cp $dst $dst.bak 2>/dev/null || true; mv $dst.new $dst; wc -l < $dst" || return 1
@@ -3528,14 +3542,70 @@ _publish_static_to_prod_fs()
         return 0
     fi
 
-    # 绿目录全量推送（SSH 参数对齐 remote_exec；指纹/清单随目录整体到达）
+    # 绿目录填充（#708 性能批，2026-12-19）：原 `rsync -az --delete` 每班全量
+    # 重推 ~10G/29k 对象（新构建 mtime 全新 → size+mtime 比较全差量）。改
+    # 「硬链接快照 + 清单差量」：cp -al 瞬时克隆 live → green（零数据拷贝），
+    # 按 .noda-manifest 内容 diff 只传变更/新增（rsync temp+rename 断开共享
+    # inode，live 旧内容不受污染——蓝绿隔离红线，禁 --inplace）、分块 rm 删除。
+    # live 缺席/清单缺失/含空格路径（首发/异常）→ 回退全量 rsync（历史路径
+    # 一字不动）。推送失败不单独处理——下方文件数对账失败自会走全量 rsync 收敛。
+    local _live_dir="$root/$product"
+    local _green_dir="$root/$product-green"
     local rsync_ssh="ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=10 -o ServerAliveCountMax=6"
     if [ -n "${SSH_KEY_FILE:-}" ]; then
         rsync_ssh="ssh -i $SSH_KEY_FILE -o StrictHostKeyChecking=no -o ServerAliveInterval=10 -o ServerAliveCountMax=6"
     fi
-    if ! rsync -az --delete -e "$rsync_ssh" "$out_dir/" "$R4S_HOST:$root/$product-green/"; then
-        log_error "绿目录 rsync 失败（fs）——主目录未动"
-        return 1
+    if [ "$(remote_exec "test -f $_live_dir/.noda-manifest && echo y || echo n" 30 2>/dev/null | tr -d '[:space:]')" = "y" ] \
+        && remote_exec "rm -rf $_green_dir && cp -al $_live_dir $_green_dir"; then
+        local _work; _work=$(mktemp -d /tmp/noda-fs-diff.XXXXXX) || _work=""
+        if [ -n "$_work" ] \
+            && remote_exec "cat $_live_dir/.noda-manifest" > "$_work/remote.manifest" 2>/dev/null \
+            && [ -s "$_work/remote.manifest" ] \
+            && ! grep -qE '^[0-9a-f]{64}  \./.* ' "$_work/remote.manifest" "$out_dir/.noda-manifest" 2>/dev/null; then
+            awk 'NR==FNR { r[substr($2, 3)] = $1; next }
+                 { p = substr($2, 3); if (!(p in r) || r[p] != $1) print p }' \
+                "$_work/remote.manifest" "$out_dir/.noda-manifest" > "$_work/changed"
+            awk 'NR==FNR { l[substr($2, 3)] = $1; next }
+                 { p = substr($2, 3); if (!(p in l)) print p }' \
+                "$out_dir/.noda-manifest" "$_work/remote.manifest" > "$_work/deleted"
+            local _n_ch _n_del
+            _n_ch=$(wc -l < "$_work/changed" | tr -d ' ')
+            _n_del=$(wc -l < "$_work/deleted" | tr -d ' ')
+            log_info "绿目录差量（fs #708）：cp -al 快照 + 传 ${_n_ch} 删 ${_n_del}（总 $(wc -l < "$out_dir/.noda-manifest" | tr -d ' ')）"
+            if [ "$_n_del" -gt 0 ]; then
+                # 删除走分块 rm（--files-from 无法表达「源缺应删」；500 行/块防
+                # ssh 命令行溢出）。仅作用 green——live 旧版硬链接不受影响。
+                split -l 500 "$_work/deleted" "$_work/dchunk."
+                local _dch
+                for _dch in "$_work"/dchunk.*; do
+                    [ -f "$_dch" ] || continue
+                    remote_exec "cd $_green_dir && xargs -r rm -f --" < "$_dch" || true
+                done
+            fi
+            if [ "$_n_ch" -gt 0 ]; then
+                rsync -a --files-from="$_work/changed" -e "$rsync_ssh" \
+                    "$out_dir/" "$R4S_HOST:$_green_dir/" || true
+            fi
+            # 元文件不走 diff 清单（manifest 生成时自排除）——显式推送新清单/
+            # 指纹，否则下一班 diff 对陈旧面产生幻影重传、版本断言读到旧 sha
+            rsync -a -e "$rsync_ssh" \
+                "$out_dir/.noda-manifest" "$out_dir/.noda-artifact-hash" \
+                "$R4S_HOST:$_green_dir/" || true
+            rm -rf "$_work"
+        else
+            [ -n "$_work" ] && rm -rf "$_work"
+            log_warn "绿目录差量前置缺失（live 清单/临时目录）——回退全量 rsync（fs）"
+            rsync -az --delete -e "$rsync_ssh" "$out_dir/" "$R4S_HOST:$_green_dir/" || {
+                log_error "绿目录 rsync 失败（fs）——主目录未动"
+                return 1
+            }
+        fi
+    else
+        log_warn "live 目录/清单缺失（首发或异常）——回退全量 rsync（fs）"
+        rsync -az --delete -e "$rsync_ssh" "$out_dir/" "$R4S_HOST:$_green_dir/" || {
+            log_error "绿目录 rsync 失败（fs）——主目录未动"
+            return 1
+        }
     fi
 
     # 文件数对账：本地 find 计数 vs 目标 find 计数（本地 FS 强一致，重试纯兜底；
@@ -3617,7 +3687,47 @@ _publish_static_to_stg_fs()
         return 0
     fi
 
-    if ! rsync -az --delete "$out_dir/" "$root/$product-green/"; then
+    # 绿目录填充（#708 性能批，同 prod fs 手法）：cp -al 硬链接快照 + 清单
+    # 差量（rsync 不带 --inplace，temp+rename 断开共享 inode——蓝绿隔离红线）；
+    # live 清单缺失（首发）回退全量 rsync。
+    if [ -f "$root/$product/.noda-manifest" ] \
+        && { rm -rf "$root/$product-green" && cp -al "$root/$product" "$root/$product-green"; } 2>/dev/null; then
+        local _swork; _swork=$(mktemp -d /tmp/noda-fs-stg-diff.XXXXXX)
+        if cp "$root/$product/.noda-manifest" "$_swork/remote.manifest" \
+            && ! grep -qE '^[0-9a-f]{64}  \./.* ' "$_swork/remote.manifest" "$out_dir/.noda-manifest" 2>/dev/null; then
+            awk 'NR==FNR { r[substr($2, 3)] = $1; next }
+                 { p = substr($2, 3); if (!(p in r) || r[p] != $1) print p }' \
+                "$_swork/remote.manifest" "$out_dir/.noda-manifest" > "$_swork/changed"
+            awk 'NR==FNR { l[substr($2, 3)] = $1; next }
+                 { p = substr($2, 3); if (!(p in l)) print p }' \
+                "$out_dir/.noda-manifest" "$_swork/remote.manifest" > "$_swork/deleted"
+            local _s_ch _s_del
+            _s_ch=$(wc -l < "$_swork/changed" | tr -d ' ')
+            _s_del=$(wc -l < "$_swork/deleted" | tr -d ' ')
+            log_info "stg 绿目录差量（fs #708）：cp -al 快照 + 传 ${_s_ch} 删 ${_s_del}（总 $(wc -l < "$out_dir/.noda-manifest" | tr -d ' ')）"
+            if [ "$_s_del" -gt 0 ]; then
+                split -l 500 "$_swork/deleted" "$_swork/dchunk."
+                local _sdch
+                for _sdch in "$_swork"/dchunk.*; do
+                    [ -f "$_sdch" ] || continue
+                    ( cd "$root/$product-green" && xargs -r rm -f -- ) < "$_sdch" || true
+                done
+            fi
+            if [ "$_s_ch" -gt 0 ]; then
+                rsync -a --files-from="$_swork/changed" "$out_dir/" "$root/$product-green/" || true
+            fi
+            cp "$out_dir/.noda-manifest" "$out_dir/.noda-artifact-hash" "$root/$product-green/"
+            rm -rf "$_swork"
+        else
+            rm -rf "$_swork"
+            log_warn "stg 绿目录差量前置缺失——回退全量 rsync（fs stg）"
+            rsync -az --delete "$out_dir/" "$root/$product-green/"
+        fi
+    else
+        log_warn "stg live 目录/清单缺失（首发）——回退全量 rsync（fs stg）"
+        rsync -az --delete "$out_dir/" "$root/$product-green/"
+    fi
+    if [ ! -d "$root/$product-green" ]; then
         log_error "绿目录 rsync 失败（fs stg）——主目录未动"
         return 1
     fi

@@ -204,27 +204,15 @@ pipeline {
             }
         }
 
-        stage('Build') {
+        // 测试挡板独立成 stage（2026-10-04 拆分）……#708 fail-fast 重排（2026-12-19）：
+        // 内层 checkout + preflight + lint + 挡板整体前移到本 stage，Build 退化为纯构建
+        // ——注定失败的班次在 checkout+挡板段（~3-15m）即止损，不再白烧 next build
+        // /docker build（9-16m）。成功路径串行总量不变（挡板本来就在构建前跑不了
+        // 并行），仅执行顺序前移。stage 名保持 'Test'（监控/通知脚本依赖不变）。
+        stage('Test') {
             options {
-                // checkout + preflight + docker build（Mac）+ 静态产物构建。
-                // 近 9 班实测 9.5~12.4m，20m 封顶留 ~8m 余量；
-                // 2026-11-07 由 45m 收紧——#1264 网络挂死 38min 实证需更早止损
-                // （外层 curl 已另加 max-time 300 根修，超时层是最后防线）
-                // 2026-12-12 上调 30m：目录扩容后 nearby 静态班实测 .next 14G +
-                // out 6.8G（23022 页 + 8500+ 图），SSG 生成 3.5m + 导出 ~5m，
-                // 20m 已在 #1764/#1767 两班吃穿（盘面健康时也逼近上限）；
-                // 2026-12-13 上调 45m：#1781/#1782 两班 30m 超时 ABORTED（#1781
-                // IO 竞争拖慢、#1782 盘面 33Gi 基线干净仍 30.3m 吃穿——批量
-                // 增长后 30m 名义余量仅 3.5m，容差不设防）；#1264 形态挂死
-                // 止损由 45m 兜底（外层 curl max-time 300 根修不变）。
-                // 2026-12-13 上调 60m：#1786 Build 45.3m 撞 45m 闸 ABORTED（批22
-                // 同量级增量反比 #1785 的 24m 翻倍——swap 22.7G 满压下 SSG 页
-                // 面翻转变慢，本轮零本地 IO 竞争已排除串行纪律问题；宿主重启
-                // 清 swap 属业主拍板项，闸值先行容差）；挂死止损由外层 curl
-                // max-time 300 兜底不变。
-                // 2026-12-15 拆出 Queue Gate stage（门禁/卫生/displayName 前移），
-                // 本 stage 预算纯构建，60m 不变。
-                timeout(time: 60, unit: 'MINUTES')
+                // checkout + preflight + lint + 挡板：Go 可达 ~30m
+                timeout(time: 30, unit: 'MINUTES')
             }
             steps {
                 // CI 防线：workspace 内的 noda-apps 若是指向本地工作区的符号链接，
@@ -277,6 +265,57 @@ pipeline {
                         pipeline_preflight "$WORKSPACE/noda-apps"
                     '''
                 }
+                // Go 门禁第二层前置（#708 fail-fast）：golangci-lint v2.14.0 官方镜像
+                // （12 模块 pattern，与仓库 pnpm lint:go 完全同口径，经官方镜像 docker
+                // run 跑——构建机不装 golangci 二进制，版本钉死不漂移；module/build
+                // cache 挂持久卷，二次构建增量命中）+ api/smoke 守卫（W-01/02/04）。
+                // 原 Test 之后独立 stage 迁入：lint 违例在 ~1m 处止损，不再先烧
+                // 10-17m 测试/构建才红。static 层纯前端无 Go 面整段跳过。
+                sh '''
+                    source "$WORKSPACE/scripts/lib/log.sh"
+                    source "$WORKSPACE/scripts/pipeline-stages.sh"
+                    if [ "${LAYER}" != "static" ]; then
+                        pipeline_lint_go "$WORKSPACE/noda-apps"
+                    fi
+                '''
+                dir('noda-apps') {
+                    sh '''
+                        # 设置 PATH 包含 Node.js 和 pnpm
+                        export PATH="$HOME/.nvm/versions/node/v24.12.0/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
+                        source "$WORKSPACE/scripts/lib/log.sh"
+                        source "$WORKSPACE/scripts/pipeline-stages.sh"
+                        export LAYER_FILTER="${LAYER}"
+                        export PRODUCT_FILTER="${PRODUCT}"
+                        # 按 PRODUCT_FILTER 用 turbo --filter 只跑对应包 +
+                        # workspace 依赖 + Go 产品模块；Test 失败 = 发布挡板
+                        pipeline_test "$PWD"
+                    '''
+                    echo '✅ Lint + 单元测试通过'
+                }
+            }
+        }
+
+        stage('Build') {
+            options {
+                // 纯构建（#708 fail-fast 重排：checkout/preflight/挡板已前移 Test
+                // stage）。近 9 班实测 9.5~12.4m，20m 封顶留 ~8m 余量；
+                // 2026-11-07 由 45m 收紧——#1264 网络挂死 38min 实证需更早止损
+                // （外层 curl 已另加 max-time 300 根修，超时层是最后防线）
+                // 2026-12-12 上调 30m：目录扩容后 nearby 静态班实测 .next 14G +
+                // out 6.8G（23022 页 + 8500+ 图），SSG 生成 3.5m + 导出 ~5m，
+                // 20m 已在 #1764/#1767 两班吃穿（盘面健康时也逼近上限）；
+                // 2026-12-13 上调 45m：#1781/#1782 两班 30m 超时 ABORTED（#1781
+                // IO 竞争拖慢、#1782 盘面 33Gi 基线干净仍 30.3m 吃穿——批量
+                // 增长后 30m 名义余量仅 3.5m，容差不设防）；#1264 形态挂死
+                // 止损由 45m 兜底（外层 curl max-time 300 根修不变）。
+                // 2026-12-13 上调 60m：#1786 Build 45.3m 撞 45m 闸 ABORTED（批22
+                // 同量级增量反比 #1785 的 24m 翻倍——swap 22.7G 满压下 SSG 页
+                // 面翻转变慢，本轮零本地 IO 竞争已排除串行纪律问题；宿主重启
+                // 清 swap 属业主拍板项，闸值先行容差）；挂死止损由外层 curl
+                // max-time 300 兜底不变。
+                timeout(time: 60, unit: 'MINUTES')
+            }
+            steps {
                 // ② 一次构建，两环境复用：镜像（api/all）+ 静态产物（static/all）。
                 //    后端 preprod/prod 用同一 noda-api:<sha> 镜像（仅 env 不同）；
                 //    前端 out/ 产物 Build 产出一次，stg/prod 两桶各 mirror 一次
@@ -295,53 +334,6 @@ pipeline {
                         fi
                     '''
                 }
-            }
-        }
-
-        // 测试挡板独立成 stage（2026-10-04 拆分）：原与 preprod 部署同 stage 并行，
-        // static 层 Test 秒过后（跳 Go、static 产品无 lint/test）stage 迟迟不关闭——
-        // 其实在等 stg 发布臂——UI 呈现「Test 完了却卡住不进审批」的假象（#588 用户反馈）。
-        // 拆分后 stage 视图始终显示真实动作：Test（门禁）→ Deploy Pre-prod → 审批；
-        // 门禁前置=失败连 preprod 都不发（原并行仅省 Test 的 ~2s，无实际收益）。
-        stage('Test') {
-            options {
-                // pnpm install + turbo + go 可达 ~30m
-                timeout(time: 30, unit: 'MINUTES')
-            }
-            steps {
-                dir('noda-apps') {
-                    sh '''
-                        # 设置 PATH 包含 Node.js 和 pnpm
-                        export PATH="$HOME/.nvm/versions/node/v24.12.0/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
-                        source "$WORKSPACE/scripts/lib/log.sh"
-                        source "$WORKSPACE/scripts/pipeline-stages.sh"
-                        export LAYER_FILTER="${LAYER}"
-                        export PRODUCT_FILTER="${PRODUCT}"
-                        # 按 PRODUCT_FILTER 用 turbo --filter 只跑对应包 +
-                        # workspace 依赖 + Go 产品模块；Test 失败 = 发布挡板
-                        pipeline_test "$PWD"
-                    '''
-                    echo '✅ Lint + 单元测试通过'
-                }
-            }
-        }
-
-        // Go 门禁第二层（2026-10-05 T6）：golangci-lint v2.14.0 官方镜像（12 模块
-        // pattern，与仓库 pnpm lint:go 同口径）+ api/smoke 全仓守卫（W-01/02/04，
-        // Test stage 的产品模块切片覆盖不到）。static 层纯前端无 Go 面整段跳过。
-        stage('Go Lint') {
-            when { expression { params.LAYER != 'static' } }
-            options {
-                // 官方镜像 docker run + 冷缓存模块下载 ~10m 封顶
-                timeout(time: 15, unit: 'MINUTES')
-            }
-            steps {
-                sh '''
-                    source "$WORKSPACE/scripts/lib/log.sh"
-                    source "$WORKSPACE/scripts/pipeline-stages.sh"
-                    pipeline_lint_go "$WORKSPACE/noda-apps"
-                '''
-                echo '✅ golangci-lint + Go 守卫通过'
             }
         }
 
