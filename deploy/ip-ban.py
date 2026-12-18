@@ -168,7 +168,7 @@ OAI-SearchBot UA 仍按伪装计 bot、撞哨兵照封。
 - 修复③（通报缺口）：挤出交通知段发 TG（与封禁同级），挤出-only 轮不再记
   no action。
 
-2026-12-19 紧急全站挑战（#726 业主拍板「被集中攻击时 NZ 页也要 challenge」）：
+2026-12-19 紧急全站挑战（#46 业主拍板「被集中攻击时 NZ 页也要 challenge」）：
 geo-challenge 规则条款可切换紧急形态——挑战 zone 全部流量（NZ/AU/TW、admin、
 全部主机名），豁免仅 IP 真值（cf.client.bot/Google 15169+396982+官方段/Ahrefs
 段/站主），摘国别与 DuckAssistBot UA 软豁免（Googlebot 不解挑战故官方段豁免
@@ -1828,7 +1828,7 @@ GEO_CLAUSE = (
 GEO_ZONES = ("noda.co.nz",)   # shuotong.wang zone 无此规则，不受影响（复用
                               # HOTLINK_ZONES 模式：main 循环只对成员 zone 调用）
 
-# ---- 紧急全站挑战（2026-12-19 #726 业主拍板：集中攻击时 NZ/AU/TW 亦挑战）----
+# ---- 紧急全站挑战（2026-12-19 #46 业主拍板：集中攻击时 NZ/AU/TW 亦挑战）----
 # 触发双通道：① `ip-ban.py emergency [分钟]` 手动；② tripwire 单轮出口数
 # ≥ EMERGENCY_TRIP_BURST_N 自动开 EMERGENCY_TTL（decide_emergency）。条款并入
 # geo-challenge 规则（Free 版 5/5 配额满不能加新条；动作同为 managed_challenge），
@@ -1862,7 +1862,7 @@ def _geo_diff_note(live, canonical, ctx=40):
 
 
 def emergency_geo_clause():
-    """紧急条款（#726）：挑战 zone 全部流量——含 NZ/AU/TW、admin、全部主机名；
+    """紧急条款（#46）：挑战 zone 全部流量——含 NZ/AU/TW、admin、全部主机名；
     豁免仅 IP 真值：cf.client.bot / Google（ASN 15169+396982+官方段）/ Ahrefs
     段 / 站主 IP。与 GEO_CLAUSE 同豁免基座保 SEO，摘国别与 UA 软豁免。"""
     return ('((not cf.client.bot) and (ip.geoip.asnum ne 15169 '
@@ -2613,7 +2613,7 @@ def main():
     # （ip/ua/referer/时间——源站日志只留 8 小时，state 是唯一长期取证面）。
     apply_trip_proposals(events, bans, proposals)
 
-    # ---- 紧急全站挑战（#726）：集中指纹攻击自动触发；条款在下方 CF 同步生效，
+    # ---- 紧急全站挑战（#46）：集中指纹攻击自动触发；条款在下方 CF 同步生效，
     # 到期解除在通知段（geo 已拉回 canonical 后发 TG）----
     em_until = int(state.get("emergency_until") or 0)
     em_engage_msg = None

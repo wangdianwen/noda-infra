@@ -1870,7 +1870,7 @@ def test_verify_cycles_paired_with_1min_cron(ip_ban):
     assert ip_ban.VERIFY_CYCLES == 30
 
 
-# ---- 2026-12-19 #726 紧急全站挑战：NZ/AU/TW 亦挑战，保 IP 真值豁免 ----
+# ---- 2026-12-19 #46 紧急全站挑战：NZ/AU/TW 亦挑战，保 IP 真值豁免 ----
 
 def test_emergency_geo_clause_shape(ip_ban):
     """紧急条款：无国别豁免（NZ/AU/TW 亦挑战）、无 DuckAssist UA 软豁免；
