@@ -32,7 +32,8 @@ HEALTH_CHECK_INTERVAL="${HEALTH_CHECK_INTERVAL:-4}"
 # static 容器 nginx 启动宽限（2026-11-27 #1616 判例）：新构建 nginx 在 0.25 CPU
 # cap + r4s 基线负载下绑定监听实测 ~120s（大 map 集解析），旧 120s 健康门临界
 # 失败→蓝绿回滚。start-period 须盖过启动期（期间探活不计 retries），蓝绿
-# 等待窗须盖过 start-period。
+# 等待窗须盖过 start-period。（2026-12-19：--cpus 0.25→2 后 nginx -t 实测
+# 23s，启动解析同量级提速，宽限/健康门保留作防御纵深。）
 STATIC_HEALTH_START_PERIOD="${STATIC_HEALTH_START_PERIOD:-240}"
 STATIC_HEALTH_WAIT="${STATIC_HEALTH_WAIT:-420}"
 # 探针窗 10×3s=30s：#76 www 实证——对账补传 mirror 刚灌完 ~300MB 写，seaweedfs
@@ -1137,7 +1138,7 @@ _start_prod_static()
             -v $PROD_STATIC_ROOT:/var/noda-static:ro \
             --memory 128m \
             --memory-reservation 32m \
-            --cpus 0.25 \
+            --cpus 2 \
             --log-driver json-file \
             --log-opt max-size=10m \
             --log-opt max-file=3 \
@@ -1180,7 +1181,7 @@ _start_prod_static()
             -v "$PROJECT_ROOT/docker/volumes/ops-logs:/var/log/rl429:rw" \
             --memory 128m \
             --memory-reservation 32m \
-            --cpus 0.25 \
+            --cpus 2 \
             --log-driver json-file \
             --log-opt max-size=10m \
             --log-opt max-file=3 \
@@ -1226,7 +1227,8 @@ _deploy_prod_static_bluegreen()
         return 1
     fi
     # 健康门（STATIC_HEALTH_WAIT 缺省 420s：2026-11-27 #1616 判例——新构建
-    # nginx 0.25 CPU 下绑定监听实测 ~120s，旧 120s 门临界失败回滚）
+    # nginx 0.25 CPU 下绑定监听实测 ~120s，旧 120s 门临界失败回滚；
+    # 2026-12-19 --cpus 2 后解析 23s，门保留作防御纵深）
     if ! wait_container_healthy "$next_container" "$STATIC_HEALTH_WAIT" true true; then
         log_error "蓝绿：新 static 容器（${next_container}）未通过健康门 — 移除新容器，旧容器继续服务（自动回滚）"
         remote_exec "docker rm -f $next_container >/dev/null 2>&1 || true"
