@@ -58,6 +58,7 @@ need "排队班纳入防堆班（queue api 查询在位）" "grep -q 'queue/api/
 need "同 commit 预检走 ls-remote 对 origin/main" "grep -q 'ls-remote origin -h refs/heads/main' $S"
 need "内层 SHA 从 BuildData(remoteUrls=noda-apps.git) 提取" "grep -q 'noda-apps.git' $S"
 need "防堆班拒绝时 TG 告警" "grep -q '触发被拒' \$S"
+need "跨层数据源依赖双向护栏（#2044/#2045 判例：static 烘线上 api 数据，api 重部署毒化在途 static 预渲染）" "grep -q '跨层依赖' \$S"
 need "同 commit 拒绝时 TG 告警" "grep -q '同 commit 防重' \$S"
 need "参数合法性预检在位（Choice 校验 500 前置拦截）" "grep -q '参数不在 job 选项列表' \$S"
 need "预检 fail-open（查询失败放行）" "grep -q 'Jenkins 是最终裁判' \$S"

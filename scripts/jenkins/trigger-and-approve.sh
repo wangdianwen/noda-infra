@@ -154,6 +154,63 @@ for it in d.get("items") or []:
     if prod == sys.argv[1] and _ov(lay or "all", sys.argv[2]):
         hits.append("q" + str(it.get("id")))
 print(",".join(hits[:5]))' "$PRODUCT" "$LAYER" "$JOB" 2>/dev/null) || QUEUED=""
+  # 1.5b 跨层数据源依赖（2026-12-19 #2044/#2045 判例，双向）：static 班构建期从
+  # 线上 prod api 烘数据（BFF_URL）——static 在途时触发 api（重部署窗口）会毒化
+  # 在途 static 的预渲染（BFF 挂起→页面 60s 超时×N 重试拖慢整班）；api 在途时触发
+  # static 同理撞窗口。两个方向都查：触发 api 查同产品 static 在途/排队，触发
+  # static 查同产品 api 在途/排队；命中即拒；FORCE_TRIGGER=1 可越过。
+  case "$LAYER" in
+    api|static)
+      _X_LAYER=$([ "$LAYER" = "api" ] && echo static || echo api)
+      API_HIT=$( { curl -s --max-time 10 "${AUTH[@]}" -b "$JAR" \
+        "$JENKINS/job/$JOB/api/json?tree=builds%5Bnumber,building,actions%5Bparameters%5Bname,value%5D%5D%5D" 2>/dev/null |
+        python3 -c '
+import sys, json
+d = json.load(sys.stdin, strict=False)
+if not any("building" in b for b in d.get("builds", [])):
+    sys.exit(3)
+hits = []
+for b in d.get("builds", []):
+    if not b.get("building"):
+        continue
+    prod = lay = None
+    for a in b.get("actions") or []:
+        for p in a.get("parameters") or []:
+            if p.get("name") == "PRODUCT":
+                prod = p.get("value")
+            elif p.get("name") == "LAYER":
+                lay = p.get("value")
+    if prod == sys.argv[1] and (lay or "all") in (sys.argv[2], "all"):
+        hits.append(str(b["number"]))
+print(",".join(hits[:5]))' "$PRODUCT" "$_X_LAYER" 2>/dev/null
+        curl -s --max-time 10 "${AUTH[@]}" -b "$JAR" \
+        "$JENKINS/queue/api/json?tree=items%5Bid,task%5Bname%5D,actions%5Bparameters%5Bname,value%5D%5D%5D" 2>/dev/null |
+        python3 -c '
+import sys, json
+d = json.load(sys.stdin, strict=False)
+hits = []
+for it in d.get("items") or []:
+    t = it.get("task") or {}
+    if t.get("name") != sys.argv[2]:
+        continue
+    prod = lay = None
+    for a in it.get("actions") or []:
+        for p in a.get("parameters") or []:
+            if p.get("name") == "PRODUCT":
+                prod = p.get("value")
+            elif p.get("name") == "LAYER":
+                lay = p.get("value")
+    if prod == sys.argv[1] and (lay or "all") in (sys.argv[3], "all"):
+        hits.append("q" + str(it.get("id")))
+print(",".join(hits[:5]))' "$PRODUCT" "$JOB" "$_X_LAYER" 2>/dev/null
+      } 2>/dev/null) || API_HIT=""
+      if [ -n "$API_HIT" ]; then
+        echo "⛔ 跨层依赖：同产品 ${_X_LAYER} 班在途/排队（${API_HIT}）——${LAYER} 与 ${_X_LAYER} 共享线上 api 数据面，撞重部署窗口会拖垮整班（#2044/#2045 判例）；等它完工再触发，或 FORCE_TRIGGER=1 越过"
+        "$DIR/tg-notify.sh" "⛔ ${PRODUCT}/${LAYER}/${MODE} 触发被拒：${_X_LAYER} 班在途/排队 ${API_HIT}（跨层数据源依赖判例）" || true
+        exit 1
+      fi
+      ;;
+  esac
   if [ -n "$INFLIGHT" ] || [ -n "$QUEUED" ]; then
     echo "⛔ 同产品同层 ${PRODUCT}/${LAYER} 已有在途/排队班（在途: ${INFLIGHT:-无}｜排队: ${QUEUED:-无}），拒绝堆班——等它完工/审批后再触发"
     echo "   （跨层（api↔static）不受此限；确要叠加请 FORCE_TRIGGER=1 重跑；盲目堆班会叠审批门并挤爆溢出槽）"
