@@ -29,7 +29,8 @@ need "LAYER=api 跳过（api 班不需要图）" '[ "${LAYER_FILTER:-all}" != "a
 need "仅 nearby/全仓回退切片" 'nearby|"")' "$S"
 need "fail-fast：清单 <1000 行即红" "live 树异常" "$S"
 need "降级路径：盘上字节完整时告警放行" "旧 ws 遗留" "$S"
-need "fail-fast：r4s 不可达且盘上无字节" "r4s 不可达且盘上无字节" "$S"
+need "fail-fast：3 次重试皆空且盘上无字节" "3 次重试皆空（r4s 不可达）且盘上无字节" "$S"
+need "重试容瞬断（#2049 判例：单次拉取瞬断即空）" "第 \${_attempt}/3 次拉取为空" "$S"
 need_absent "CI 路径不再调用 fetch-images.sh（回拉门已移除）" 'bash "$apps_dir/scripts/fetch-images.sh"' "$S"
 need_absent "旧回拉门日志已移除" "images 回拉前置检查" "$S"
 

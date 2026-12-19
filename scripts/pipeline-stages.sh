@@ -807,15 +807,28 @@ pipeline_test()
     # src/test-support/images-availability.ts 的 imageExists 对账（盘上优先、
     # 缺盘查清单）；内容比对类守卫（md5/readdir/--check）由 hasImageBytes()
     # 自动 skip，本地 dev 不受影响。部署侧零改动（0b9cdcb 冻结面原样）。
-    # 清单 <1000 行 = live 树异常，fail-fast 不带病进测试；r4s 不可达但盘上
-    # 有完整字节（旧 ws 遗留）时降级告警放行（守卫走盘上实查）。
+    # 3 次重试（#2049 判例：班内多路 ssh 密集后 4s 处单次拉取瞬断即空——
+    # 同款命令事后 1:1 复现成功，且当时 2>/dev/null 吞掉 remote_exec 内部
+    # xtrace 与 ssh 报错无法定位；stderr 不吞 + 重试 = 可观测 + 容瞬断，
+    # 对齐 fs 对账 3 次收敛重试先例）。清单 <1000 行 = live 树异常 fail-fast
+    # 不带病进测试；3 次皆空但盘上有完整字节（旧 ws 遗留）降级告警放行。
     if [ "${LAYER_FILTER:-all}" != "api" ]; then
         case "${PRODUCT_FILTER:-}" in
             nearby|"")
                 local _listing="$apps_dir/nearby/web/.images-listing.txt"
-                local _disk_count
+                local _disk_count _attempt _listing_ok=0
                 _disk_count=$( (find "$apps_dir/nearby/web/public/images" -type f 2>/dev/null || true) | wc -l | tr -d ' ' )
-                if remote_exec "cd $PROD_STATIC_ROOT/sites/nearby/images && find . -type f" 60 2>/dev/null | sed 's|^\./||' > "$_listing" && [ -s "$_listing" ]; then
+                for _attempt in 1 2 3; do
+                    rm -f "$_listing"
+                    remote_exec "cd $PROD_STATIC_ROOT/sites/nearby/images && find . -type f" 60 | sed 's|^\./||' > "$_listing" || true
+                    if [ -s "$_listing" ]; then
+                        _listing_ok=1
+                        break
+                    fi
+                    log_warn "images 清单门：r4s 清单第 ${_attempt}/3 次拉取为空（瞬断？）——重试"
+                    sleep 2
+                done
+                if [ "$_listing_ok" = "1" ]; then
                     local _n
                     _n=$(wc -l < "$_listing" | tr -d ' ')
                     if [ "${_n:-0}" -lt 1000 ]; then
@@ -830,7 +843,7 @@ pipeline_test()
                     log_warn "r4s 清单拉取失败，但盘上字节完整（${_disk_count:-0} 文件，旧 ws 遗留）——守卫走盘上实查，降级放行"
                 else
                     rm -f "$_listing"
-                    log_error "images 清单门失败：r4s 不可达且盘上无字节（${_disk_count:-0} 文件）——守卫将红，fail-fast"
+                    log_error "images 清单门失败：3 次重试皆空（r4s 不可达）且盘上无字节（${_disk_count:-0} 文件）——守卫将红，fail-fast"
                     return 1
                 fi
                 ;;
