@@ -4,20 +4,29 @@
 <dict>
   <key>Label</key><string>com.noda.affiliate-revenue</string>
   <!-- 联盟收入抓取器（noda-apps#720 分项 A）：Mac mini 每日 08:05 NZST
-       （错开 adsense 07:30）跑 Playwright headless Chromium 抓 GYG/Viator
-       上一完成月佣金+订单数 → ssh r4s psql upsert ops_metrics。
+       （错开 adsense 07:30）抓 GYG/Viator 上一完成月佣金+订单数 →
+       ssh r4s psql upsert ops_metrics。
+       浏览器通道（2026-12-20 实测定型）：真 Chrome（--browser-channel
+       chrome）+ 常驻 profile + headed——内置 Chromium headless 被 GYG
+       Cloudflare 挑战门拦死（2026-12-20 08:05 本 job 实证 exit 1，带
+       cookie 亦挂），Viator DataDome 同理；headed 真 Chrome 两平台登录
+       全链实证通过。headed 需 Mac 处于 GUI 登录会话（锁屏可跑）。
        依赖一次性准备（见 scripts/affiliate_revenue_sync.py 顶注）：
-       uv/Chromium（uv 以 with playwright 方式跑，playwright install chromium）、
+       uv（uv 以 with playwright 方式跑）、本机 Google Chrome、
        doppler login（noda/prd AFFILIATE_* 五键）、ssh r4s 免密、
        website-gate credentials/tg.env（失败 TG 告警）。
-       首装/会话失效时先手动跑 scripts/affiliate_revenue_sync.py 的 login
-       模式（headed 落 storage_state，0600 @ ~/.config/noda/affiliate-revenue/），
-       此后本 job 全自动。 -->
+       首装/会话失效时先手动跑 scripts/affiliate_revenue_sync.py 的
+       --login --browser-channel chrome --headless false
+       --user-data-dir ~/.noda/affiliate-crawler-profile（headed 落会话，
+       persistent profile 路径 cookie 常驻不导出），此后本 job 全自动。
+       注：取数瓦片选择器尚 PROBE-PENDING（GYG 侧瓦片数据层事故 +
+       Viator 月报入口待钉），钉死前本 job 每日硬失败发 TG 告警=设计行为
+       （绝不猜数写脏数）。 -->
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string>
     <string>-c</string>
-    <string>cd "$HOME/Project/noda-infra" &amp;&amp; exec /opt/homebrew/bin/uv run --with playwright python scripts/affiliate_revenue_sync.py &gt;&gt; "$HOME/Library/Logs/noda-affiliate-revenue.log" 2&gt;&amp;1</string>
+    <string>cd "$HOME/Project/noda-infra" &amp;&amp; exec /opt/homebrew/bin/uv run --with playwright python scripts/affiliate_revenue_sync.py --browser-channel chrome --headless false --user-data-dir "$HOME/.noda/affiliate-crawler-profile" &gt;&gt; "$HOME/Library/Logs/noda-affiliate-revenue.log" 2&gt;&amp;1</string>
   </array>
   <key>WorkingDirectory</key><string>/Users/dianwenwang/Project/noda-infra</string>
   <key>EnvironmentVariables</key>
