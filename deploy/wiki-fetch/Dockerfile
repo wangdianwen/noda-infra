@@ -31,7 +31,9 @@ ENV PLAYWRIGHT_EXECUTABLE_PATH=/usr/bin/chromium-browser \
 COPY wiki_fetch.py /app/wiki_fetch.py
 WORKDIR /app
 
-# 一次性批处理容器（非守护）：退出码 0=正常（含队列为空）/ 1=接口不可用 /
+# 一次性批处理容器（非守护）：退出码 0=正常结束（至少取回一些页；队列为空 /
+# dry-run 同为 0）/ 1=接口不可用、意外错误、或整轮没有取回任何页（含全部页取页
+# 失败——单页崩溃有逐页护栏接住不崩轮，noda-apps#715 同型，issue #48）/
 # 2=令牌问题 / 3=probe 取到挑战页。资源限位在运行侧：--memory=700m（见
 # wiki-fetch-run.sh——OOM 只杀取页容器，不连坐 prod）。
 ENTRYPOINT ["python", "wiki_fetch.py"]
