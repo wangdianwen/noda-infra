@@ -684,6 +684,8 @@ need "并发旋钮 STATIC_RSYNC_PARALLEL 存在（默认 8）" "grep -q '_RSYNC_
 need "并行路径带 --whole-file（跳过 delta 基线读）" "grep -q -- '--files-from=\"\$_sh\" --whole-file' $PS"
 need "蓝绿隔离红线：并行助手无 --inplace（temp+rename 断硬链接）" "! sed -n '/^_rsync_changed_parallel()/,/^}/p' $PS | grep -q -- '--inplace'"
 need "回滚锚：=1 单进程回退分支保留" "grep -q '绿目录差量传输（单进程）' $PS"
+need "prod rsync_ssh 带 ControlMaster 复用（防 dropbear 并发连接上限，#50 基准实证）" "grep -q 'ControlMaster=auto' $PS"
+need "mux 预热先于分片发射（竞当主控=并发真连接防回潮）" "grep -qF '_mux_host=\"\${dst%%:*}\"' $PS"
 
 # mk_sh_case_env - 造一个被测函数可直接调用的临时环境
 # 输出: CHANGED 文件路径（$1 行）

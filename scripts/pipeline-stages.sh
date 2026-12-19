@@ -3662,6 +3662,16 @@ _rsync_changed_parallel()
     local work
     work=$(mktemp -d /tmp/noda-rsync-shards.XXXXXX)
     split -l "$shard_size" "$changed" "$work/shard."
+    # mux 预热（#50）：ssh_cmd 含 ControlMaster 时，先建主控连接再放分片——
+    # 否则 N 分片并发竞当主控=并发建 N 条真连接，撞 r4s dropbear 未认证上限
+    # （实测第 6 条起 kex reset）。主机段取自 dst（host:/path 形态剥路径）。
+    # 预热失败仅告警（分片自带容忍+对账门兜底）。
+    if [ -n "$ssh_cmd" ]; then
+        local _mux_host="${dst%%:*}"
+        if ! $ssh_cmd "$_mux_host" true >/dev/null 2>&1; then
+            log_warn "并行传输 mux 预热失败（继续，分片自建连接）"
+        fi
+    fi
     local _pid_map="" _sh _i=0
     for _sh in "$work"/shard.*; do
         [ -f "$_sh" ] || continue
@@ -3721,9 +3731,14 @@ _publish_static_to_prod_fs()
     # 一字不动）。推送失败不单独处理——下方文件数对账失败自会走全量 rsync 收敛。
     local _live_dir="$root/$product"
     local _green_dir="$root/$product-green"
-    local rsync_ssh="ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=10 -o ServerAliveCountMax=6"
+    # ControlMaster 连接复用（#50）：并行分片同时开 N 条新 SSH 连接会撞 r4s
+    # dropbear 未认证连接上限（实测第 6 条起 kex reset，#50 基准实证）——mux
+    # 让全部分片复用一条已认证 TCP，既绕上限又省每分片握手；ControlPersist
+    # 300s 覆盖发布尾段（元文件推送/对账收敛）后自愈回收。
+    local _mux_opts="-o ControlMaster=auto -o ControlPath=/tmp/noda-mux-$$-%C -o ControlPersist=300"
+    local rsync_ssh="ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=10 -o ServerAliveCountMax=6 ${_mux_opts}"
     if [ -n "${SSH_KEY_FILE:-}" ]; then
-        rsync_ssh="ssh -i $SSH_KEY_FILE -o StrictHostKeyChecking=no -o ServerAliveInterval=10 -o ServerAliveCountMax=6"
+        rsync_ssh="ssh -i $SSH_KEY_FILE -o StrictHostKeyChecking=no -o ServerAliveInterval=10 -o ServerAliveCountMax=6 ${_mux_opts}"
     fi
     # images 冻结面（#742）：--delete 的收敛语义必须跳过 images 树（out 不含
     # images，不排除=按 --delete 把 live 里 16k 张图删光）；对账 find 同步排除
