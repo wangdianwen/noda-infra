@@ -2962,7 +2962,7 @@ _publish_static_to_prod()
     # ==========================================
     if [ "${STATIC_BLUEGREEN:-1}" = "1" ]; then
         local bg_prefix="sites/$product-green"
-        if ! _static_manifest_sync "$endpoint" "$s3a" "$s3s" "noda-static" "$bg_prefix" "$web_dir/out"; then
+        if ! _static_manifest_sync "$endpoint" "$s3a" "$s3s" "noda-static" "$bg_prefix" "$web_dir/out" "$product"; then
             log_error "绿桶同步失败（主前缀未动）"
             _publish_site_cleanup
             return 1
@@ -2998,6 +2998,7 @@ _publish_static_to_prod()
         # 原子切换（spike 2026-10-07：50k 对象预计 50-60s，180s 看门狗）
         local mv_main="/buckets/noda-static/sites/$product"
         local mv_old="/buckets/noda-static/sites/$product-old"
+        local _mv1_done=0
         if [ -n "$(_rc "$endpoint" "$s3a" "$s3s" lsf -R --files-only "SW:noda-static/sites/$product/" 2>/dev/null | head -1)" ]; then
             log_info "蓝绿切换 [1/2]：主前缀 → $product-old（回滚锚点，预计 ~1 分钟静默）..."
             if ! _weed_fs_mv "$mv_main" "$mv_old"; then
@@ -3005,6 +3006,7 @@ _publish_static_to_prod()
                 _publish_site_cleanup
                 return 1
             fi
+            _mv1_done=1
         else
             log_info "首次发布（主前缀不存在），跳过 mv1"
         fi
@@ -3018,6 +3020,23 @@ _publish_static_to_prod()
             fi
             _publish_site_cleanup
             return 1
+        fi
+        # images 冻结回植（#742）：green 从 out 全量上传不含 images——mv2 后把
+        # 回滚锚里的 images 子树一次元数据 rename 回植 live（零对象拷贝）。
+        # 失败反向回滚（green 退回绿位、old 复位主前缀=旧版带图继续服务）。
+        if [ "$_mv1_done" = "1" ] && [ -n "$(_rc "$endpoint" "$s3a" "$s3s" lsf -R --files-only "$mv_old/images/" 2>/dev/null | head -1)" ]; then
+            if ! _weed_fs_mv "$mv_old/images" "$mv_main/images"; then
+                log_error "images 回植 mv 失败——反向回滚（主前缀=旧版带图）..."
+                if _weed_fs_mv "$mv_main" "/buckets/noda-static/sites/$product-green" \
+                    && _weed_fs_mv "$mv_old" "$mv_main"; then
+                    log_warn "已回滚（主前缀=旧版，images 完整）；绿桶保留待排查"
+                else
+                    log_error "反向回滚失败——立即人工：fs.mv $mv_old $mv_main"
+                fi
+                _publish_site_cleanup
+                return 1
+            fi
+            log_info "images 冻结回植完成（#742）：$mv_old/images → $mv_main/images"
         fi
         log_success "蓝绿切换完成（原子 rename，旧版保留于 $product-old 待夜间清理）"
 
@@ -3042,7 +3061,7 @@ _publish_static_to_prod()
     _static_snapshot_rotate_prod "$product" "noda-static" "$endpoint" "$s3a" "$s3s"
 
     # 清单差量镜像：只传变更/新增/删除（详见 _static_manifest_sync）
-    if ! _static_manifest_sync "$endpoint" "$s3a" "$s3s" "noda-static" "sites/$product" "$web_dir/out"; then
+    if ! _static_manifest_sync "$endpoint" "$s3a" "$s3s" "noda-static" "sites/$product" "$web_dir/out" "$product"; then
         log_error "静态站同步失败"
         _publish_site_cleanup
         return 1
@@ -3053,16 +3072,19 @@ _publish_static_to_prod()
     # copy，rclone 自身按 size/mtime 比较会补齐缺失对象），绝不清空前缀；
     # 哨兵单对象存在性兜底。
     local objs src_objs attempt
-    src_objs=$(find "$web_dir/out" -type f 2>/dev/null | wc -l | tr -d ' ')
+    local _img_sync_ex=""
+    _static_images_frozen "$product" && _img_sync_ex="--exclude /images/**"
+    src_objs=$(find "$web_dir/out" -type f -not -path '*/images/*' 2>/dev/null | wc -l | tr -d ' ')
     objs=0
     for attempt in 1 2 3; do
-        objs=$(_rc "$endpoint" "$s3a" "$s3s" lsf -R --files-only "SW:noda-static/sites/$product/" 2>/dev/null | wc -l | tr -d ' ')
+        objs=$(_rc "$endpoint" "$s3a" "$s3s" lsf -R --files-only "SW:noda-static/sites/$product/" 2>/dev/null | grep -vE '(^|/)images/' | wc -l | tr -d ' ')
         if [ "${objs:-0}" -eq "${src_objs:-0}" ]; then
             break
         fi
         # 不平（少=漏传/截断，多=中止发布的孤儿）→ 全量 sync 收敛（含删除）后重数
+        # （images 冻结 #742：sync 排除 images 树，桶里 16k 图不经发布删除）
         log_warn "桶列举 ${objs} ≠ 源 ${src_objs}——全量 sync 收敛（第 ${attempt} 次）..."
-        _rc "$endpoint" "$s3a" "$s3s" sync "$web_dir/out/" "SW:noda-static/sites/$product/" >/dev/null 2>&1 || true
+        _rc "$endpoint" "$s3a" "$s3s" sync "$web_dir/out/" "SW:noda-static/sites/$product/" $_img_sync_ex >/dev/null 2>&1 || true
     done
 
     local publish_ok="true"
@@ -3190,7 +3212,7 @@ _publish_static_to_stg()
     fi
 
     # 清单差量镜像
-    if ! _static_manifest_sync "$endpoint" "$stg_a" "$stg_s" "noda-static-stg" "sites/$product" "$web_dir/out"; then
+    if ! _static_manifest_sync "$endpoint" "$stg_a" "$stg_s" "noda-static-stg" "sites/$product" "$web_dir/out" "$product"; then
         log_error "preprod 桶（noda-static-stg）同步失败"
         return 1
     fi
@@ -3199,17 +3221,20 @@ _publish_static_to_stg()
     # 计数走 mc 平铺列举——rclone 递归 lsf 分页行走会整子树漏报（#711/#712
     # snagme 570/11,930 实证，对象其实在桶），漏报→对账永假→发布被误杀
     local stg_src_objs stg_objs stg_attempt
-    stg_src_objs=$(find "$web_dir/out" -type f 2>/dev/null | wc -l | tr -d ' ')
+    stg_src_objs=$(find "$web_dir/out" -type f -not -path '*/images/*' 2>/dev/null | wc -l | tr -d ' ')
     stg_objs=0
     local stg_mc_alias="reconcile-stg-${product}"
+    local _stg_img_ex=""
+    _static_images_frozen "$product" && _stg_img_ex="--exclude /images/**"
     mc alias set "$stg_mc_alias" "$endpoint" "$stg_a" "$stg_s" >/dev/null 2>&1 || true
     for stg_attempt in 1 2 3; do
-        stg_objs=$(mc ls --recursive "$stg_mc_alias/noda-static-stg/sites/$product/" 2>/dev/null | wc -l | tr -d ' ')
+        # images 冻结（#742）：计数过滤桶里 images 子树（不经发布通道删除）
+        stg_objs=$(mc ls --recursive "$stg_mc_alias/noda-static-stg/sites/$product/" 2>/dev/null | grep -vE '(^|/)images/' | wc -l | tr -d ' ')
         if [ "${stg_objs:-0}" -eq "${stg_src_objs:-0}" ] && [ "${stg_objs:-0}" -gt 0 ]; then
             break
         fi
         log_warn "stg 桶列举 ${stg_objs:-0} ≠ 源 ${stg_src_objs:-0}——全量 sync 收敛（第 ${stg_attempt} 次），10s 后执行..."
-        _rc "$endpoint" "$stg_a" "$stg_s" sync "$web_dir/out/" "SW:noda-static-stg/sites/$product/" >/dev/null 2>&1 || true
+        _rc "$endpoint" "$stg_a" "$stg_s" sync "$web_dir/out/" "SW:noda-static-stg/sites/$product/" $_stg_img_ex >/dev/null 2>&1 || true
         sleep 10
     done
     mc alias remove "$stg_mc_alias" >/dev/null 2>&1 || true
@@ -3529,6 +3554,27 @@ _fs_switch_stg()
     return 0
 }
 
+# _static_images_frozen - images 冻结面判定（#742 仓库去二进制化，2026-12-19）。
+# nearby 的 images 树（~1.43G/16k 文件）源上桶、仓库不再持有（public/images 已
+# untrack）→ out/ 与 .noda-manifest 从此不含 images。所有发布路径的「删除面」
+# 必须把 images 排除，否则下一班发布按清单差集/全量 sync 把桶里 16k 张图全删
+# （清桶事故面）；对账计数两侧同步排除（images 树不参与蓝绿 diff，随 cp -al
+# 快照/old 锚原地随行）。仅 nearby 冻结；其余产品 public/images 仍随 out 发布。
+# 参数: $1=product
+_static_images_frozen() { [ "$1" = "nearby" ]; }
+
+# _static_images_filter_list - 冻结时从清单差集列表剔除 images/ 条目。
+# ⚠️ grep 退出码与 mv 解耦：差集全部为 images（#742 场景 deleted=全部 16k 图）
+# 时 grep -v 零输出退出 1，&& 短路会让过滤失效——恰在最危险场景失效。
+# 参数: $1=product $2=列表文件
+_static_images_filter_list()
+{
+    _static_images_frozen "$1" || return 0
+    [ -f "$2" ] || return 0
+    grep -v '^images/' "$2" > "$2.noimg" || true
+    mv "$2.noimg" "$2" 2>/dev/null || true
+}
+
 # _publish_static_to_prod_fs - prod fs 后端发布（#8：rsync 推送 + mv 蓝绿切换 +
 # cp -al 快照）。无中继/无 S3 凭据/无 mc 对账/无 vacuum 交互。绿目录全量 rsync
 # （--delete 收敛上次残留）→ 文件数对账（3 次收敛重试，不平绝不切换，对齐 s3
@@ -3570,6 +3616,10 @@ _publish_static_to_prod_fs()
     if [ -n "${SSH_KEY_FILE:-}" ]; then
         rsync_ssh="ssh -i $SSH_KEY_FILE -o StrictHostKeyChecking=no -o ServerAliveInterval=10 -o ServerAliveCountMax=6"
     fi
+    # images 冻结面（#742）：--delete 的收敛语义必须跳过 images 树（out 不含
+    # images，不排除=按 --delete 把 live 里 16k 张图删光）；对账 find 同步排除
+    local _img_ex=""
+    _static_images_frozen "$product" && _img_ex="--exclude=/images/"
     if [ "$(remote_exec "test -f $_live_dir/.noda-manifest && echo y || echo n" 30 2>/dev/null | tr -d '[:space:]')" = "y" ] \
         && remote_exec "rm -rf $_green_dir && cp -al $_live_dir $_green_dir"; then
         local _work; _work=$(mktemp -d /tmp/noda-fs-diff.XXXXXX) || _work=""
@@ -3583,6 +3633,10 @@ _publish_static_to_prod_fs()
             awk 'NR==FNR { l[substr($2, 3)] = $1; next }
                  { p = substr($2, 3); if (!(p in l)) print p }' \
                 "$out_dir/.noda-manifest" "$_work/remote.manifest" > "$_work/deleted"
+            # images 冻结（#742）：out 清单不含 images → 差集会把桶里 16k 图全判
+            # 删除——两个差集列表先剔 images/ 条目再计数控删
+            _static_images_filter_list "$product" "$_work/changed"
+            _static_images_filter_list "$product" "$_work/deleted"
             local _n_ch _n_del
             _n_ch=$(wc -l < "$_work/changed" | tr -d ' ')
             _n_del=$(wc -l < "$_work/deleted" | tr -d ' ')
@@ -3610,14 +3664,14 @@ _publish_static_to_prod_fs()
         else
             [ -n "$_work" ] && rm -rf "$_work"
             log_warn "绿目录差量前置缺失（live 清单/临时目录）——回退全量 rsync（fs）"
-            rsync -az --delete -e "$rsync_ssh" "$out_dir/" "$R4S_HOST:$_green_dir/" || {
+            rsync -az --delete $_img_ex -e "$rsync_ssh" "$out_dir/" "$R4S_HOST:$_green_dir/" || {
                 log_error "绿目录 rsync 失败（fs）——主目录未动"
                 return 1
             }
         fi
     else
         log_warn "live 目录/清单缺失（首发或异常）——回退全量 rsync（fs）"
-        rsync -az --delete -e "$rsync_ssh" "$out_dir/" "$R4S_HOST:$_green_dir/" || {
+        rsync -az --delete $_img_ex -e "$rsync_ssh" "$out_dir/" "$R4S_HOST:$_green_dir/" || {
             log_error "绿目录 rsync 失败（fs）——主目录未动"
             return 1
         }
@@ -3626,20 +3680,35 @@ _publish_static_to_prod_fs()
     # 文件数对账：本地 find 计数 vs 目标 find 计数（本地 FS 强一致，重试纯兜底；
     # 不平重推幂等收敛，3 次后仍不平绝不切换）
     local src_objs objs attempt
-    src_objs=$(find "$out_dir" -type f 2>/dev/null | wc -l | tr -d ' ')
+    local _gfind_ex=""
+    _static_images_frozen "$product" && _gfind_ex="-not -path '*/images/*'"
+    src_objs=$(find "$out_dir" -type f $_gfind_ex 2>/dev/null | wc -l | tr -d ' ')
     objs=0
     for attempt in 1 2 3; do
-        objs=$(remote_exec "find $root/$product-green -type f 2>/dev/null | wc -l" 120 2>/dev/null | tr -d '[:space:]') || objs=0
+        objs=$(remote_exec "find $root/$product-green -type f $_gfind_ex 2>/dev/null | wc -l" 120 2>/dev/null | tr -d '[:space:]') || objs=0
         [ -z "$objs" ] && objs=0
         if [ "$objs" -eq "$src_objs" ]; then
             break
         fi
         log_warn "绿目录列举 ${objs} ≠ 源 ${src_objs}——全量 rsync 收敛（第 ${attempt} 次，fs）..."
-        rsync -az --delete -e "$rsync_ssh" "$out_dir/" "$R4S_HOST:$root/$product-green/" >/dev/null 2>&1 || true
+        rsync -az --delete $_img_ex -e "$rsync_ssh" "$out_dir/" "$R4S_HOST:$root/$product-green/" >/dev/null 2>&1 || true
     done
     if [ "$objs" -ne "$src_objs" ] || [ "$objs" -lt "$min_objs" ]; then
         log_error "绿目录对账失败（源 $src_objs ≠ 目标 ${objs}）——不切换，主目录保持旧版（fs）"
         return 1
+    fi
+
+    # images 冻结守卫（#742）：切换前确认 green 的 images 树与 live 一致
+    # （差量误删/漏传在此拦截，绝不带伤切换）
+    if _static_images_frozen "$product"; then
+        local _img_live _img_green
+        _img_live=$(remote_exec "find $root/$product/images -type f 2>/dev/null | wc -l" 120 2>/dev/null | tr -d '[:space:]') || _img_live=0
+        _img_green=$(remote_exec "find $root/$product-green/images -type f 2>/dev/null | wc -l" 120 2>/dev/null | tr -d '[:space:]') || _img_green=0
+        if [ "${_img_live:-0}" -ne "${_img_green:-0}" ]; then
+            log_error "images 冻结守卫（fs prod）：live ${_img_live:-0} ≠ green ${_img_green:-0}——不切换，主目录保持旧版"
+            return 1
+        fi
+        log_info "images 冻结守卫（fs prod）：green=${_img_green:-0} == live=${_img_live:-0}"
     fi
 
     # 发布前快照轮转（prev0=切换前版本）
@@ -3702,6 +3771,9 @@ _publish_static_to_stg_fs()
         return 0
     fi
 
+    # images 冻结面（#742）：同 prod fs——--delete 与对账 find 必须排除 images 树
+    local _img_ex=""
+    _static_images_frozen "$product" && _img_ex="--exclude=/images/"
     # 绿目录填充（#708 性能批，同 prod fs 手法）：cp -al 硬链接快照 + 清单
     # 差量（rsync 不带 --inplace，temp+rename 断开共享 inode——蓝绿隔离红线）；
     # live 清单缺失（首发）回退全量 rsync。
@@ -3716,6 +3788,9 @@ _publish_static_to_stg_fs()
             awk 'NR==FNR { l[substr($2, 3)] = $1; next }
                  { p = substr($2, 3); if (!(p in l)) print p }' \
                 "$out_dir/.noda-manifest" "$_swork/remote.manifest" > "$_swork/deleted"
+            # images 冻结（#742）：差集先剔 images/ 条目再计数控删
+            _static_images_filter_list "$product" "$_swork/changed"
+            _static_images_filter_list "$product" "$_swork/deleted"
             local _s_ch _s_del
             _s_ch=$(wc -l < "$_swork/changed" | tr -d ' ')
             _s_del=$(wc -l < "$_swork/deleted" | tr -d ' ')
@@ -3736,11 +3811,11 @@ _publish_static_to_stg_fs()
         else
             rm -rf "$_swork"
             log_warn "stg 绿目录差量前置缺失——回退全量 rsync（fs stg）"
-            rsync -az --delete "$out_dir/" "$root/$product-green/"
+            rsync -az --delete $_img_ex "$out_dir/" "$root/$product-green/"
         fi
     else
         log_warn "stg live 目录/清单缺失（首发）——回退全量 rsync（fs stg）"
-        rsync -az --delete "$out_dir/" "$root/$product-green/"
+        rsync -az --delete $_img_ex "$out_dir/" "$root/$product-green/"
     fi
     if [ ! -d "$root/$product-green" ]; then
         log_error "绿目录 rsync 失败（fs stg）——主目录未动"
@@ -3748,19 +3823,33 @@ _publish_static_to_stg_fs()
     fi
 
     local src_objs objs attempt
-    src_objs=$(find "$out_dir" -type f 2>/dev/null | wc -l | tr -d ' ')
+    local _gfind_ex=""
+    _static_images_frozen "$product" && _gfind_ex="-not -path '*/images/*'"
+    src_objs=$(find "$out_dir" -type f $_gfind_ex 2>/dev/null | wc -l | tr -d ' ')
     objs=0
     for attempt in 1 2 3; do
-        objs=$(find "$root/$product-green" -type f 2>/dev/null | wc -l | tr -d ' ')
+        objs=$(eval "find \"$root/$product-green\" -type f $_gfind_ex 2>/dev/null" | wc -l | tr -d ' ')
         if [ "$objs" -eq "$src_objs" ]; then
             break
         fi
         log_warn "stg 绿目录列举 ${objs} ≠ 源 ${src_objs}——全量 rsync 收敛（第 ${attempt} 次，fs）..."
-        rsync -az --delete "$out_dir/" "$root/$product-green/" >/dev/null 2>&1 || true
+        rsync -az --delete $_img_ex "$out_dir/" "$root/$product-green/" >/dev/null 2>&1 || true
     done
     if [ "$objs" -ne "$src_objs" ] || [ "$objs" -lt "$min_objs" ]; then
         log_error "stg 绿目录对账失败（源 $src_objs ≠ 目标 ${objs}，fs）——不切换，主目录保持旧版"
         return 1
+    fi
+
+    # images 冻结守卫（#742）：切换前确认 green 的 images 树与 live 一致
+    if _static_images_frozen "$product"; then
+        local _img_live _img_green
+        _img_live=$(find "$root/$product/images" -type f 2>/dev/null | wc -l | tr -d ' ')
+        _img_green=$(find "$root/$product-green/images" -type f 2>/dev/null | wc -l | tr -d ' ')
+        if [ "${_img_live:-0}" -ne "${_img_green:-0}" ]; then
+            log_error "images 冻结守卫（fs stg）：live ${_img_live:-0} ≠ green ${_img_green:-0}——不切换，主目录保持旧版"
+            return 1
+        fi
+        log_info "images 冻结守卫（fs stg）：green=${_img_green:-0} == live=${_img_live:-0}"
     fi
 
     _fs_snapshot_stg "$product"
@@ -4030,7 +4119,7 @@ _weed_fs_mv()
 # 参数: $1=endpoint $2=ak $3=sk $4=bucket_root $5=prefix $6=out目录
 _static_manifest_sync()
 {
-    local endpoint="$1" ak="$2" sk="$3" bucket_root="$4" prefix="$5" out_dir="$6"
+    local endpoint="$1" ak="$2" sk="$3" bucket_root="$4" prefix="$5" out_dir="$6" product="${7:-}"
     local remote="SW:$bucket_root/$prefix"
     local work
     work=$(mktemp -d /tmp/noda-manifest.XXXXXX) || return 1
@@ -4044,7 +4133,10 @@ _static_manifest_sync()
     [ "$_dt" -ge 5 ] && log_warn "桶内清单 GET 耗时 ${_dt}s（≥5s：weed 响应劣化——查 r4s weed swap/cgroup/compaction，本次发版将持续变慢）"
     if [ "$remote_ok" != "true" ] || [ ! -s "$work/remote.manifest" ]; then
         log_info "桶内无清单（首次 rclone 发布）→ 全量 sync 打底（收敛中止发布的孤儿对象）..."
-        if ! _rc "$endpoint" "$ak" "$sk" sync "$out_dir/" "$remote/"; then
+        # images 冻结（#742）：sync 含删除语义——桶里 images 树不经发布通道删除
+        local _sync_ex=""
+        _static_images_frozen "$product" && _sync_ex="--exclude /images/**"
+        if ! _rc "$endpoint" "$ak" "$sk" sync "$out_dir/" "$remote/" $_sync_ex; then
             rm -rf "$work"
             return 1
         fi
@@ -4073,6 +4165,11 @@ _static_manifest_sync()
     awk 'NR==FNR { l[substr($2, 3)] = $1; next }
          { p = substr($2, 3); if (!(p in l)) print p }' \
         "$out_dir/.noda-manifest" "$work/remote.manifest" > "$work/deleted"
+
+    # images 冻结（#742）：out 清单不含 images → deleted 差集=桶里全部 16k 图，
+    # 删除执行前先剔 images/ 条目（桶侧 images 树独立管理，永不经发布删除）
+    _static_images_filter_list "$product" "$work/changed"
+    _static_images_filter_list "$product" "$work/deleted"
 
     local n_ch n_del
     n_ch=$(wc -l < "$work/changed" | tr -d ' ')
