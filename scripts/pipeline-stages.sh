@@ -880,8 +880,10 @@ pipeline_test()
             pnpm exec turbo run lint --filter="$node_pkg..." &&
             pnpm exec turbo run test --filter="$node_pkg..." &&
             # test:i18n 为根级跨产品脚本（i18n parity 校验，秒级），无法按产品切分，保留全跑；
+            # test:push-images 为根级脚本（#754 冻结树小资产推送通道守卫，白名单/对账/回滚语义，秒级），同口径全跑
             # typecheck 原随全仓 pnpm test 尾部执行，此处收窄到同一产品切片，保持挡板强度
             pnpm test:i18n &&
+            pnpm test:push-images &&
             pnpm exec turbo run typecheck --filter="$node_pkg..."
         fi
     ); then
