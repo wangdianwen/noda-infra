@@ -6,6 +6,9 @@
 #           2026-11-02 #8 源由 weed S3 迁本地）
 #   第四段：avatars 头像增量（本地 cdn 目录→staging→/noda备份/avatars；2026-11-02 #8 新增，
 #           头像此前仅 B2 一介质备份，补百度侧异介质缺口）
+#   第五段：nearby images 内容图集增量（fs 后端 live 目录→staging→/noda备份/nearby-images；
+#           2026-12-19 #742 新增——images 从 git 仓库冻结后 live 目录成唯一副本，补冷备缺口；
+#           注意与第三段互补：cdn/nearby=爬取素材不含 images）
 # 各段独立锁、独立 Telegram 告警；本入口只负责串行编排与汇总日志
 # 由 crontab 每天 03:30 调用；日志 /var/log/noda-baidu-sync-all.log
 SCRIPTS=/mnt/mmc1-4/System/Scripts
@@ -27,5 +30,7 @@ sh "$SCRIPTS/system-config-backup.sh" >> "$LOG" 2>&1 \
 ( setsid sh "$SCRIPTS/nearby-baidu-backup.sh" >> "$LOG" 2>&1 & )
 # 4) avatars 头像（本地 cdn 目录 staging 后单文件上传 → /noda备份/avatars；#8 补百度侧缺口）
 ( setsid sh "$SCRIPTS/avatars-baidu-backup.sh" >> "$LOG" 2>&1 & )
+# 5) nearby images 内容图集（fs live 目录 staging 后单文件上传 → /noda备份/nearby-images；#742 补缺口）
+( setsid sh "$SCRIPTS/nearby-images-baidu-backup.sh" >> "$LOG" 2>&1 & )
 echo "=== 统一百度同步结束 rc=$RC $(date +%F" "%T) ===" >> "$LOG"
 exit $RC
