@@ -3630,19 +3630,29 @@ _static_images_filter_list()
 
 # _rsync_changed_parallel - 绿目录差量并行传输（noda-infra#50，2026-12-20）。
 # 历史单进程 rsync --files-from 逐文件推送实测 ~18 对象/秒（#2037：13,121 对象
-# 725s；#2052：1,846 对象 66s）——瓶颈是每文件串行往返（SSH RTT + delta 基线读 +
-# 目标 eMMC 逐文件创建），非带宽。这里把 changed 清单切成 N 份互斥分片，N 个
-# rsync 并发同推同一 green 目录：
+# 725s）——瓶颈是每文件串行往返（SSH RTT + delta 基线读 + 目标 SD/eMMC 逐文件
+# 创建），非带宽。这里把 changed 清单切成 N 份互斥分片，N 个 rsync 并发同推
+# 同一 green 目录：
 #   - 文件集互斥（清单 diff 语义保证）→ 目标目录相同也无写冲突；
 #   - rsync 默认 temp+rename 断开硬链接（蓝绿隔离红线不变，禁 --inplace）；
 #   - --whole-file 跳过 delta 基线读：清单差量文件本就是内容哈希有差，整文件
-#     直传更省每文件两次往返；内容正确性由下方文件数对账 + 下一班清单 diff 兜底；
-#   - 分片失败不阻断（对齐历史 || true 语义）：对账不平自会走全量 rsync 收敛。
-# STATIC_RSYNC_PARALLEL=1 回退历史单进程路径（回滚锚，一字不差）；<1 视同默认。
-# 单分片下限 _RSHARD_MIN 对象：小差量（日常 1-2k）自动收敛为 1-8 个进程，
-# 不为几十个文件空起 8 进程。
+#     直传更省每文件两次往返。
+# 并发真连接 + 错峰发射（#50 三判例演进）：
+#   ① dropbear 未认证连接上限 ~5，第 6 条并发建连被 kex reset（#2056 判例：
+#      8 分片同发 → 分片 6/8、7/8、8/8 全灭）→ 分片间隔 STATIC_RSYNC_STAGGER
+#      （默认 1s）错峰，前一连接完成认证后下一分片才建连，未认证窗口恒 ≤1；
+#   ② 不用 ControlMaster：mux 单 TCP 内 channel 被 dropbear 串行处理，
+#      #2059 实测 45 对象/秒聚合（13k 传输 288s）vs #2056 真连接 ~234 对象/秒
+#      （1405 对象 ≤6s）——真连接才拿得到 8 倍并发；
+#   ③ 分片失败 fail-closed（返回 1 → 调用方 set -e 中止发布，不切换）：
+#      对账门只数文件数不校验内容（#2056 判例：分片失败后 green 里旧内容
+#      硬链接照样凑数 → 内容盲区静默上线），「不阻断+收敛」语义已被判例
+#      否决；蓝绿红线=绝不带伤切换。
+# STATIC_RSYNC_PARALLEL=1 回退历史单进程路径（回滚锚，|| true 语义不变）。
 # 参数: $1=changed清单 $2=源目录 $3=目标目录（可含 host:） $4=ssh命令串（本机传空串）
+# 返回: 0=全部分片成功；1=有分片失败（单进程回退路径恒 0）
 _RSYNC_PARALLEL_DEFAULT=8
+_RSYNC_STAGGER_DEFAULT=1
 _RSHARD_MIN=250
 _rsync_changed_parallel()
 {
@@ -3659,22 +3669,18 @@ _rsync_changed_parallel()
     local shards=$(( (n + _RSHARD_MIN - 1) / _RSHARD_MIN ))
     [ "$shards" -gt "$parallel" ] && shards=$parallel
     local shard_size=$(( (n + shards - 1) / shards ))
+    local stagger="${STATIC_RSYNC_STAGGER:-$_RSYNC_STAGGER_DEFAULT}"
+    case "$stagger" in ''|*[!0-9]*) stagger=$_RSYNC_STAGGER_DEFAULT ;; esac
     local work
     work=$(mktemp -d /tmp/noda-rsync-shards.XXXXXX)
     split -l "$shard_size" "$changed" "$work/shard."
-    # mux 预热（#50）：ssh_cmd 含 ControlMaster 时，先建主控连接再放分片——
-    # 否则 N 分片并发竞当主控=并发建 N 条真连接，撞 r4s dropbear 未认证上限
-    # （实测第 6 条起 kex reset）。主机段取自 dst（host:/path 形态剥路径）。
-    # 预热失败仅告警（分片自带容忍+对账门兜底）。
-    if [ -n "$ssh_cmd" ]; then
-        local _mux_host="${dst%%:*}"
-        if ! $ssh_cmd "$_mux_host" true >/dev/null 2>&1; then
-            log_warn "并行传输 mux 预热失败（继续，分片自建连接）"
-        fi
-    fi
     local _pid_map="" _sh _i=0
     for _sh in "$work"/shard.*; do
         [ -f "$_sh" ] || continue
+        # 错峰：非首分片先等 stagger 秒再建连——上一连接已过 dropbear 未认证窗
+        if [ -n "$_pid_map" ] && [ "$stagger" -gt 0 ]; then
+            sleep "$stagger"
+        fi
         _i=$((_i + 1))
         log_info "绿目录差量并行传输（#50）：分片 ${_i}/${shards}（$(wc -l < "$_sh" | tr -d ' ') 对象）"
         rsync -a --files-from="$_sh" --whole-file ${ssh_cmd:+-e "$ssh_cmd"} \
@@ -3687,10 +3693,14 @@ _rsync_changed_parallel()
         _idx="${_pair##*=}"
         if ! wait "$_pid"; then
             _rc_fail=$((_rc_fail + 1))
-            log_warn "并行分片 ${_idx}/${shards} 失败（不阻断，对账门收敛）：$(tail -c 200 "$work/log.$_idx" 2>/dev/null | tr '\n' ' ')"
+            log_warn "并行分片 ${_idx}/${shards} 失败（fail-closed，不切换）：$(tail -c 200 "$work/log.$_idx" 2>/dev/null | tr '\n' ' ')"
         fi
     done
     rm -rf "$work"
+    if [ "$_rc_fail" -gt 0 ]; then
+        log_error "绿目录差量并行传输：${_rc_fail}/${shards} 分片失败——发布中止（蓝绿不切换，内容盲区判例 #2056）"
+        return 1
+    fi
     return 0
 }
 
@@ -3731,14 +3741,14 @@ _publish_static_to_prod_fs()
     # 一字不动）。推送失败不单独处理——下方文件数对账失败自会走全量 rsync 收敛。
     local _live_dir="$root/$product"
     local _green_dir="$root/$product-green"
-    # ControlMaster 连接复用（#50）：并行分片同时开 N 条新 SSH 连接会撞 r4s
-    # dropbear 未认证连接上限（实测第 6 条起 kex reset，#50 基准实证）——mux
-    # 让全部分片复用一条已认证 TCP，既绕上限又省每分片握手；ControlPersist
-    # 300s 覆盖发布尾段（元文件推送/对账收敛）后自愈回收。
-    local _mux_opts="-o ControlMaster=auto -o ControlPath=/tmp/noda-mux-$$-%C -o ControlPersist=300"
-    local rsync_ssh="ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=10 -o ServerAliveCountMax=6 ${_mux_opts}"
+    # ⚠️ 不用 ControlMaster 复用（#50 双判例）：mux 把 8 分片压进单条 TCP，
+    # dropbear 单进程串行处理 channel → 每分片逐文件往返排队（#2059 实测
+    # 45 对象/秒聚合、13k 传输 288s）；真连接各自独立 dropbear 子进程真并发
+    # （#2056 判例 5 分片同窗 ~234 对象/秒）。并发真连接撞 dropbear 未认证
+    # 上限（~5，第 6 条起 kex reset）由 _rsync_changed_parallel 错峰发射规避。
+    local rsync_ssh="ssh -o StrictHostKeyChecking=no -o ServerAliveInterval=10 -o ServerAliveCountMax=6"
     if [ -n "${SSH_KEY_FILE:-}" ]; then
-        rsync_ssh="ssh -i $SSH_KEY_FILE -o StrictHostKeyChecking=no -o ServerAliveInterval=10 -o ServerAliveCountMax=6 ${_mux_opts}"
+        rsync_ssh="ssh -i $SSH_KEY_FILE -o StrictHostKeyChecking=no -o ServerAliveInterval=10 -o ServerAliveCountMax=6"
     fi
     # images 冻结面（#742）：--delete 的收敛语义必须跳过 images 树（out 不含
     # images，不排除=按 --delete 把 live 里 16k 张图删光）；对账 find 同步排除

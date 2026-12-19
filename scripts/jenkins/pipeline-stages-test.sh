@@ -142,7 +142,7 @@ reset_case()
     : > "${STDERR_LOG}"
     : > "${RSYNC_LOG}"
     : > "${RSYNC_SHARD_UNION}"
-    unset TEST_RSYNC_FAIL_IF STATIC_RSYNC_PARALLEL 2>/dev/null || true
+    unset TEST_RSYNC_FAIL_IF STATIC_RSYNC_PARALLEL STATIC_RSYNC_STAGGER 2>/dev/null || true
 }
 
 # add_container NAME AGE_MIN - 追加一个已存在停泊容器到 ps 视图
@@ -684,8 +684,9 @@ need "并发旋钮 STATIC_RSYNC_PARALLEL 存在（默认 8）" "grep -q '_RSYNC_
 need "并行路径带 --whole-file（跳过 delta 基线读）" "grep -q -- '--files-from=\"\$_sh\" --whole-file' $PS"
 need "蓝绿隔离红线：并行助手无 --inplace（temp+rename 断硬链接）" "! sed -n '/^_rsync_changed_parallel()/,/^}/p' $PS | grep -q -- '--inplace'"
 need "回滚锚：=1 单进程回退分支保留" "grep -q '绿目录差量传输（单进程）' $PS"
-need "prod rsync_ssh 带 ControlMaster 复用（防 dropbear 并发连接上限，#50 基准实证）" "grep -q 'ControlMaster=auto' $PS"
-need "mux 预热先于分片发射（竞当主控=并发真连接防回潮）" "grep -qF '_mux_host=\"\${dst%%:*}\"' $PS"
+need "差量传输链无 ControlMaster=auto（#2059 判例：mux 单连接串行化 45 对象/秒防回潮）" "! grep -q 'ControlMaster=auto' $PS"
+need "错峰发射旋钮 STATIC_RSYNC_STAGGER（dropbear 未认证窗口 #2056 判例）" "grep -q '_RSYNC_STAGGER_DEFAULT=1' $PS"
+need "分片失败 fail-closed（#2056 内容盲区判例：不带伤切换）" "grep -q '发布中止（蓝绿不切换，内容盲区判例 #2056）' $PS"
 
 # mk_sh_case_env - 造一个被测函数可直接调用的临时环境
 # 输出: CHANGED 文件路径（$1 行）
@@ -700,6 +701,7 @@ reset_case
 mk_sh_case_env 600
 run_case '
     export RSYNC_LOG='"${RSYNC_LOG}"' RSYNC_SHARD_UNION='"${RSYNC_SHARD_UNION}"'
+    export STATIC_RSYNC_STAGGER=0
     export PATH='"${STUB_DIR}"':$PATH
     _rsync_changed_parallel "'"${TMP}"'/p-changed.txt" /src /dst ""
     echo "rc=$?"
@@ -744,23 +746,28 @@ run_case '
 expect_rc "小清单 rc=0" "$(tail -1 "${TMP}/out.txt" | awk -F= '{print $2}')" 0
 expect_eq "小清单恰好 1 次调用" "1" "$(grep -c '^rsync ' "${RSYNC_LOG}")"
 
-echo "[Case P4] 分片失败不阻断（|| true 语义，对账门收敛）"
+echo "[Case P4] 分片失败 fail-closed（#2056 内容盲区判例：rc=1 中止发布不切换）"
 reset_case
 mk_sh_case_env 600
 run_case '
     export RSYNC_LOG='"${RSYNC_LOG}"' RSYNC_SHARD_UNION='"${RSYNC_SHARD_UNION}"'
+    export STATIC_RSYNC_STAGGER=0
     export TEST_RSYNC_FAIL_IF=shard.ab
     export PATH='"${STUB_DIR}"':$PATH
-    _rsync_changed_parallel "'"${TMP}"'/p-changed.txt" /src /dst ""
-    echo "rc=$?"
+    if _rsync_changed_parallel "'"${TMP}"'/p-changed.txt" /src /dst ""; then
+        echo "rc=0"
+    else
+        echo "rc=1"
+    fi
 ' > "${TMP}/out.txt" 2>>"${STDERR_LOG}"
-expect_rc "单分片失败整体仍 rc=0（历史 || true 语义）" "$(tail -1 "${TMP}/out.txt" | awk -F= '{print $2}')" 0
-# log_warn 走 stdout（log.sh 口径）——失败留痕在 out.txt 断言
+expect_rc "单分片失败整体 rc=1（fail-closed，调用方 set -e 中止发布）" "$(tail -1 "${TMP}/out.txt" | awk -F= '{print $2}')" 1
+# log_warn/log_error 走 stdout（log.sh 口径）——失败留痕在 out.txt 断言
 if grep -qE "并行分片.*失败" "${TMP}/out.txt"; then
     pass "失败分片留痕（分片失败告警）"
 else
     fail "失败分片留痕（分片失败告警）" "out=[$(cat "${TMP}/out.txt")]"
 fi
+expect_stderr_has "中止语义留痕（log_error→stderr，不切换，内容盲区判例）" "发布中止（蓝绿不切换"
 P4_N="$(grep -c '^rsync ' "${RSYNC_LOG}")"
 if [ "${P4_N}" -ge 2 ]; then
     pass "失败前后各分片均已尝试（${P4_N} 次调用）"
@@ -773,6 +780,7 @@ reset_case
 mk_sh_case_env 600
 run_case '
     export RSYNC_LOG='"${RSYNC_LOG}"' RSYNC_SHARD_UNION='"${RSYNC_SHARD_UNION}"'
+    export STATIC_RSYNC_STAGGER=0
     export PATH='"${STUB_DIR}"':$PATH
     _rsync_changed_parallel "'"${TMP}"'/p-changed.txt" /src /dst "ssh -i /tmp/k"
     echo "rc=$?"
