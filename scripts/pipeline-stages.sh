@@ -797,6 +797,29 @@ pipeline_test()
         ;;
     esac
 
+    # images 冻结回拉（#742 判例，2026-12-19）：nearby public/images 已去仓库二进制
+    # （源在 r4s live 目录），CI 检出无图 → 17 个「资产在盘」守卫全红 + food-scene-svg
+    # --check 同病灶（#2038-#2041 四连败实证）。nearby-web 测试切片（或全仓回退）且
+    # LAYER≠api 时，测试前按需 rsync 回拉：fetch-images.sh 幂等宁多勿缺；ws 内跨班次
+    # 持久，首班全量 ~1.43G（LAN），后续增量秒级。树明显缺失（<1000 文件）时回拉失败
+    # 直接 fail-fast 不带病进测试；树已完整时回拉失败降级为告警（漂移风险小，不阻塞发版）。
+    if [ "${LAYER_FILTER:-all}" != "api" ]; then
+        case "${PRODUCT_FILTER:-}" in
+            nearby|"")
+                local _img_count
+                _img_count=$( (find "$apps_dir/nearby/web/public/images" -type f 2>/dev/null || true) | wc -l | tr -d ' ' )
+                log_info "images 回拉前置检查：本地 nearby/web/public/images = ${_img_count:-0} 文件（#742）"
+                if ! bash "$apps_dir/scripts/fetch-images.sh"; then
+                    if [ "${_img_count:-0}" -lt 1000 ]; then
+                        log_error "images 回拉失败且本地树缺失（${_img_count:-0} 文件）——资产在盘守卫将红，fail-fast"
+                        return 1
+                    fi
+                    log_warn "images 回拉失败但本地树完整（${_img_count:-0} 文件）——降级告警继续"
+                fi
+                ;;
+        esac
+    fi
+
     # Node 侧 lint/test（2026-09-13 补过滤：此前由 Jenkinsfile 两个独立 sh 步骤全仓
     # pnpm lint / pnpm test，static 发布也要等全仓 1-2 分钟）。
     # #708（2026-12-19 业主拍板「api 班次裁 Node 切片」）：LAYER=api 跳过——api
