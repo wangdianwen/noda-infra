@@ -797,32 +797,42 @@ pipeline_test()
         ;;
     esac
 
-    # images 冻结回拉（#742 判例，2026-12-19）：nearby public/images 已去仓库二进制
-    # （源在 r4s live 目录），CI 检出无图 → 17 个「资产在盘」守卫全红 + food-scene-svg
-    # --check 同病灶（#2038-#2041 四连败实证）。nearby-web 测试切片（或全仓回退）且
-    # LAYER≠api 时，测试前按需 rsync 回拉：fetch-images.sh 幂等宁多勿缺；ws 内跨班次
-    # 持久，首班全量 ~1.43G（LAN），后续增量秒级。树明显缺失（<1000 文件）时回拉失败
-    # 直接 fail-fast 不带病进测试；树已完整时回拉失败降级为告警（漂移风险小，不阻塞发版）。
+    # images 清单门（#742 后续，2026-12-19，替代原 rsync 回拉门）：nearby
+    # public/images 已去仓库二进制（源 = r4s live 目录冻结树）。原回拉门每班
+    # rsync 全量 1.43G/353s（「ws 跨班持久」设计被内层检出 CleanBeforeCheckout
+    # 的 git clean -fdx 击穿——gitignored 文件每班清零，增量永不生效；且部署面
+    # 本就按「out 不含 images」全链路排除，字节纯属无效往返，#2047 剖析判例）。
+    # 改为拉「文件清单」：r4s find 全树 ~16k 行文本秒级，过滤在本机做（#2044
+    # 判例：BusyBox/引号展开坑），守卫经 noda-apps
+    # src/test-support/images-availability.ts 的 imageExists 对账（盘上优先、
+    # 缺盘查清单）；内容比对类守卫（md5/readdir/--check）由 hasImageBytes()
+    # 自动 skip，本地 dev 不受影响。部署侧零改动（0b9cdcb 冻结面原样）。
+    # 清单 <1000 行 = live 树异常，fail-fast 不带病进测试；r4s 不可达但盘上
+    # 有完整字节（旧 ws 遗留）时降级告警放行（守卫走盘上实查）。
     if [ "${LAYER_FILTER:-all}" != "api" ]; then
         case "${PRODUCT_FILTER:-}" in
             nearby|"")
-                local _img_count
-                _img_count=$( (find "$apps_dir/nearby/web/public/images" -type f 2>/dev/null || true) | wc -l | tr -d ' ' )
-                log_info "images 回拉前置检查：本地 nearby/web/public/images = ${_img_count:-0} 文件（#742）"
-                # 退出码只告警不裁决（#2043 判例：脚本尾行条件表达式在非 dry-run 返回 1，
-                # 「成功拉齐 16,230 却被判失败」——落盘实查才是唯一事实源）
-                if ! bash "$apps_dir/scripts/fetch-images.sh"; then
-                    log_warn "fetch-images.sh 退出码非 0（详见上方输出）——以拉后落盘实查为准复核"
-                fi
-                # 拉后复核，唯一裁决点（#2042 判例：锁分支 exit 0「已在跑」被当成功——另一检出
-                # 持锁回拉时本检出仍 0 图；<1000 一律 fail-fast 不带病进测试）
-                local _img_count_after
-                _img_count_after=$( (find "$apps_dir/nearby/web/public/images" -type f 2>/dev/null || true) | wc -l | tr -d ' ' )
-                if [ "${_img_count_after:-0}" -lt 1000 ]; then
-                    log_error "images 拉后复核不足（${_img_count_after:-0} 文件 <1000，前置 ${_img_count:-0}）——守卫将红，fail-fast"
+                local _listing="$apps_dir/nearby/web/.images-listing.txt"
+                local _disk_count
+                _disk_count=$( (find "$apps_dir/nearby/web/public/images" -type f 2>/dev/null || true) | wc -l | tr -d ' ' )
+                if remote_exec "cd $PROD_STATIC_ROOT/sites/nearby/images && find . -type f" 60 2>/dev/null | sed 's|^\./||' > "$_listing" && [ -s "$_listing" ]; then
+                    local _n
+                    _n=$(wc -l < "$_listing" | tr -d ' ')
+                    if [ "${_n:-0}" -lt 1000 ]; then
+                        rm -f "$_listing"
+                        log_error "images 清单门：r4s 清单仅 ${_n:-0} 行 <1000（live 树异常）——守卫将红，fail-fast"
+                        return 1
+                    fi
+                    export IMAGES_LISTING="$_listing"
+                    log_info "images 清单门：r4s live 清单 ${_n:-0} 条（#742 后续：不回拉字节，守卫清单对账）"
+                elif [ "${_disk_count:-0}" -ge 1000 ]; then
+                    rm -f "$_listing"
+                    log_warn "r4s 清单拉取失败，但盘上字节完整（${_disk_count:-0} 文件，旧 ws 遗留）——守卫走盘上实查，降级放行"
+                else
+                    rm -f "$_listing"
+                    log_error "images 清单门失败：r4s 不可达且盘上无字节（${_disk_count:-0} 文件）——守卫将红，fail-fast"
                     return 1
                 fi
-                log_info "images 拉后复核通过：${_img_count_after:-0} 文件"
                 ;;
         esac
     fi
