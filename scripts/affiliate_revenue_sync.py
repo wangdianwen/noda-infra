@@ -23,14 +23,18 @@
 - TOTP 本地算码（HMAC-SHA1/30s/6 位），避开窗口末尾（remaining<5s 用下一
   窗口码）；GYG「Remember this device 30 days」默认勾选减少 TOTP 频率。
 
-登录流（2026-12-18 会话实证；2026-12-19 实测修订入口）：
+登录流（2026-12-18 会话实证；2026-12-19/20 实测修订）：
 - GYG：partner.getyourguide.com/en-us/login（营销站 Log in 链接——Cloudflare
-  挑战门把守，headless 直闯必挂，首装须 --login headed 过 CF）→
-  partner-auth /u/login（邮箱→密码→回车提交）→ /u/mfa-otp-challenge（TOTP；
-  「Remember this device for 30 days」复选框被 label 覆盖，须点 label 文字）
-  → 落 partner-analyzer（Looker）
-- Viator：partners.viator.com/login（输入框 name=email/password；回车不
-  提交，须点 Sign in 按钮）→ Dashboard
+  挑战门把守，headless 直闯必挂（带 cookie 也挂，2026-12-20 实测），首装须
+  --login headed 过 CF）→ partner-auth /u/login（邮箱→密码→回车提交）→
+  /u/mfa-otp-challenge（TOTP；「Remember this device for 30 days」复选框被
+  label 覆盖，须点 label 文字）→ 落 partner-analyzer；
+  headed 真 Chrome 2026-12-20 复验全链通过，storage_state 会话复用通过
+- Viator：partners.viator.com/login（输入框 name=email/password；提交=
+  表单域 button[type=submit]「Sign in」——get_by_role 宽匹配 2026-12-20
+  实测点后 60s 无导航，表单域选择器一次过）→ /dashboard；真 Chrome
+  persistent profile 2026-12-20 复验通过且会话持久（再访 /login 直接弹回
+  /dashboard）
 
 登录态两级设计（launchd 无人值守优先，手动 --login 兜底）：
 1. 无人值守：storage_state 有效（未过期/未被踢）直接复用；失效则用 Doppler
@@ -61,7 +65,9 @@ storage_state 路径（0600，报告只写路径不写内容）：
 
 选择器钉死流程（issue 约定：具体选择器实现期用探针脚本钉死并硬编码）：
     1) `--login` 落会话后跑 `--probe`：脚本在两后台分析/报表页 dump 候选
-       瓦片/筛选器元素（tag/class/text 摘要）到 stdout（操作者本地自查）。
+       瓦片/筛选器元素（tag/class/text/svg-text/表格 摘要）到 stdout
+       （操作者本地自查）。Looker 帧定向 dump 用
+       `--probe-url <门户页> --frame-goto <looker-frame-url（可带过滤参数）>`。
     2) 把钉死结果填进下方 *SELECTOR 常量（空串=未钉死，同步路径对未钉死
        选择器直接硬失败，绝不猜）。
     3) 再跑一次默认模式验证全链路。
@@ -172,6 +178,23 @@ GYG_SESSION_URL_RE = (
 
 # GYG Analytics（Looker）：仪表盘 URL + 瓦片容器/标题/值选择器 + 月份筛选器
 # PROBE-PENDING（--probe dump 候选后钉死；空串=同步硬失败）
+#
+# 2026-12-20 探针实证（钉路由/过滤器，数值侧仍 PENDING）：
+# - 门户数据页=partner.getyourguide.com/en-us/dashboard/overview，内嵌两个
+#   Looker iframe：dashboards/393（General performance：Report Date +
+#   Chart+Table View 两过滤 chip、Your next payout 瓦、Breakdown 表瓦）与
+#   dashboards/387（Activity performance：Date/Chart View/Tour* 过滤）
+# - Looker 过滤器全走 URL 参数且已实测生效：frame 导航到
+#   https://looker.getyourguide.com/embed/dashboards/393?Report+Date=1+month+
+#   ago+for+1+month&Chart+%2B+Table+View=Month&embed_domain=<portal>&sdk=2
+#   → chip 渲染「Report Date is in the last 1 complete month」（=上一完成月
+#   口径，与目标窗吻合）；embed_domain 须保持门户域（frame 内导航实测通过）
+# - 数值侧 PENDING 根因=GYG 侧数据层事故（2026-12-20 三轮复验）：393 全部
+#   KPI 瓦 inner_text 恒空（无 svg text、无 table 节点），payout 瓦自述
+#   「Current tech. issue, will be back soon」。瓦片数值恢复渲染后再跑
+#   --probe --frame-goto（探针已备 svg text+table dump）钉死瓦片选择器。
+#   备选线索：payout 瓦提示「see your monthly bill or refer to the booking
+#   report」、门户顶导航 Analytics 下拉（dump 未及展开）
 GYG_ANALYTICS_URL = ""  # 例：https://partner-analyzer.getyourguide.com/some/dashboard/path
 GYG_TILE_SELECTOR = ""  # 瓦片容器（例：[data-testid="tile"]）
 GYG_TILE_TITLE_SELECTOR = ""  # 瓦片内标题元素
@@ -183,9 +206,19 @@ GYG_MONTH_FILTER_SELECTOR = ""  # 月份筛选器触发元素（Looker filter to
 # Viator（登录后 SPA Dashboard：Gross Commission 瓦片 + 订单瓦片/报表）
 VIATOR_EMAIL_SELECTOR = 'input[name="email"]'
 VIATOR_PASSWORD_SELECTOR = 'input[name="password"]'
-VIATOR_SIGNIN_TEXT = "Sign in"  # 回车不提交，须点 Sign in 按钮
+# 提交钮=表单域 submit（2026-12-20 表单 dump 实证：唯一 form（action
+# /login#）内 name=email/password + button[type=submit]「Sign in」+ Show
+# 可见性切换钮；get_by_role 宽匹配实测点后 60s 无导航——弃用）
+VIATOR_SIGNIN_SELECTOR = 'form button[type="submit"]'
 VIATOR_LANDED_URL_RE = r"partners\.viator\.com/(?!login)"
-# PROBE-PENDING：Dashboard 瓦片定位
+# PROBE-PENDING：月度取数源。2026-12-20 实证——
+# - 账户币种 NZD 已核验：dashboard 头部「Noda - NZD - P00328287」
+# - /dashboard 瓦片窗=「last 30 days」（Visitors/Gross Bookings/Gross
+#   Commission 等 5 瓦）≠ 上一完成月——窗口不符，不得用（VIATOR_WINDOW_
+#   VERIFIED 维持 False 的实据）
+# - /dashboard/reports 直达路由 45s 渲染全空（0 控件 0 链接）——月度报表/
+#   Exports 真实入口待钉（疑需从门户内导航进入，或报表区在 Performance/
+#   Finance 下拉；--probe 会在登录后 dump 导航链接可续查）
 VIATOR_DASHBOARD_URL = ""  # 例：https://partners.viator.com/dashboard（探针核对）
 VIATOR_TILE_SELECTOR = ""
 VIATOR_TILE_TITLE_SELECTOR = ""
@@ -665,8 +698,9 @@ def gyg_login(page, creds: GyxCredentials, screenshot_dir: Path = EVIDENCE_DIR) 
 
 def viator_login(page, creds: GyxCredentials,
                  screenshot_dir: Path = EVIDENCE_DIR) -> None:
-    """Viator 登录链（2026-12-18 实证）：name=email/password；回车不提交，
-    点 Sign in 按钮。无 MFA。表单不出现（DataDome 拦）时先取证再硬失败。"""
+    """Viator 登录链（2026-12-18/20 实证）：name=email/password；回车不提交，
+    点表单域 button[type=submit]（「Sign in」）。无 MFA。表单不出现
+    （DataDome 拦）时先取证再硬失败。落地 /dashboard 约 5s（2026-12-20）。"""
     log("Viator 登录开始")
     page.goto(VIATOR_LOGIN_URL, wait_until="domcontentloaded",
               timeout=NAV_TIMEOUT_MS)
@@ -681,7 +715,11 @@ def viator_login(page, creds: GyxCredentials,
     POLITE.wait()
     page.fill(VIATOR_PASSWORD_SELECTOR, creds.viator_password)
     POLITE.wait()
-    page.get_by_role("button", name=VIATOR_SIGNIN_TEXT).first.click()
+    try:
+        page.locator(VIATOR_SIGNIN_SELECTOR).first.click(timeout=20_000)
+    except Exception:  # noqa: BLE001 — 提交钮缺失现场取证再硬失败
+        shot(page, "viator-signin-missing", screenshot_dir)
+        raise
     page.wait_for_url(re.compile(VIATOR_LANDED_URL_RE),
                       timeout=LOGIN_TIMEOUT_MS)
     log(f"Viator 登录完成 → {page.url[:80]}")
@@ -824,12 +862,25 @@ def viator_portal(context, page, creds: GyxCredentials | None,
 # ------------------------------------------------------------- probe 模式 ----
 
 
-def probe_dump(page, url: str, portal: str) -> None:
+def probe_dump(page, url: str, portal: str, frame_goto: str = "") -> None:
     """dump 候选瓦片/筛选元素（tag#id.class + 文本摘要）供钉死选择器。
-    仅操作者本地自查用（含业务数字，不进 TG/库）。"""
+    仅操作者本地自查用（含业务数字，不进 TG/库）。
+    frame_goto 非空：把页内首个 looker frame 导航到该 URL 后再 dump
+    （Looker embed 过滤器全走 URL 参数——探月度瓦片用）。"""
     POLITE.wait()
     page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
-    page.wait_for_timeout(8_000)  # Looker/SPA 渲染
+    page.wait_for_timeout(12_000)  # portal SPA + Looker iframe 挂载
+    if frame_goto:
+        target = next((f for f in page.frames if "looker" in f.url), None)
+        if target is None:
+            print("  -- frame-goto: 页内无 looker frame 可导航 --")
+        else:
+            print(f"  -- frame-goto {frame_goto[:160]} --")
+            target.goto(frame_goto, wait_until="domcontentloaded",
+                        timeout=NAV_TIMEOUT_MS)
+            page.wait_for_timeout(15_000)  # Looker 数据渲染
+    else:
+        page.wait_for_timeout(8_000)
     print(f"\n===== {portal} 探针 @ {url}（page url={page.url}）=====")
     hints = ["[data-testid]", "[class*=tile]", "[class*=Tile]",
              "[class*=kpi]", "[class*=card]", "[class*=stat]",
@@ -866,7 +917,7 @@ def probe_dump(page, url: str, portal: str) -> None:
             if f.url in ("about:blank",) or "usercentrics" in f.url:
                 continue
             if len(page.frames) > 1:
-                print(f"  -- frame {f.name!r} :: {f.url[:120]} --")
+                print(f"  -- frame {f.name!r} :: {f.url[:300]} --")
             # 帧内瓦片候选（Looker tile/vis 类）
             fhints = ["[data-testid]", "[class*=tile]", "[class*=Tile]",
                       "[class*=vis]", "[class*=Title]", "[class*=title]"]
@@ -905,6 +956,18 @@ def probe_dump(page, url: str, portal: str) -> None:
                                 vals.append(" ".join(
                                     (c.inner_text() or "").split())[:24])
                             print("      | " + " | ".join(vals))
+                except Exception:  # noqa: BLE001
+                    pass
+                # 单值 KPI 瓦片的数值常渲染为 SVG <text>（inner_text 盲区）
+                try:
+                    svg_texts = f.evaluate(
+                        "() => Array.from(document.querySelectorAll("
+                        "'svg text')).map(t => (t.textContent || '').trim()"
+                        ").filter(Boolean).slice(0, 120)")
+                    if svg_texts:
+                        print("    -- svg texts --")
+                        for t in svg_texts:
+                            print(f"      {t!r}")
                 except Exception:  # noqa: BLE001
                     pass
     except Exception:  # noqa: BLE001
@@ -1018,7 +1081,7 @@ def run_login(creds: GyxCredentials, session: BrowserSession,
 
 def run_probe(creds: GyxCredentials | None, session: BrowserSession,
               platform: str = "both", screenshot_dir: Path = EVIDENCE_DIR,
-              probe_url: str = "") -> int:
+              probe_url: str = "", frame_goto: str = "") -> int:
     """探针：登录会话下 dump 候选瓦片/筛选器 + 页面链接（钉死选择器与发现
     仪表 URL 用）。仅操作者本地自查（含业务数字，不进 TG/库）。"""
     use_storage = not session.persistent
@@ -1040,7 +1103,7 @@ def run_probe(creds: GyxCredentials | None, session: BrowserSession,
             gyg_portal(ctx, page, creds, use_storage_state=use_storage)
         else:
             viator_portal(ctx, page, creds, use_storage_state=use_storage)
-        probe_dump(page, url, name)
+        probe_dump(page, url, name, frame_goto)
         shot(page, f"probe-{name.lower()}", screenshot_dir)
         if ctx is not session._ctx:
             ctx.close()
@@ -1107,6 +1170,9 @@ def main() -> int:
                     help=f"证据截图目录（默认 {EVIDENCE_DIR}）")
     ap.add_argument("--probe-url", default="",
                     help="探针改 dump 任意 URL（配 --platform 定向；钉选择器用）")
+    ap.add_argument("--frame-goto", default="",
+                    help="探针把页内首个 looker frame 导航到该 URL（Looker 过滤"
+                         "器 URL 参数；钉月度瓦片用，配 --probe-url）")
     ap.add_argument("--no-alert", action="store_true",
                     help="失败不发 TG 告警（手动调试泳道用；launchd 勿用）")
     ap.add_argument("--force", action="store_true",
@@ -1146,7 +1212,8 @@ def main() -> int:
                                      screenshot_dir)
                 if args.probe:
                     return run_probe(creds, session, args.platform,
-                                     screenshot_dir, args.probe_url)
+                                     screenshot_dir, args.probe_url,
+                                     args.frame_goto)
                 rc = run_sync(month, args.dry_run, creds, session,
                               args.platform, screenshot_dir)
                 if rc == 0 and not args.dry_run:
