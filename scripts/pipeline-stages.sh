@@ -3706,10 +3706,135 @@ _rsync_changed_parallel()
     return 0
 }
 
+# ============================================
+# 绿目录内容校验门（noda-infra#51，2026-12-20）
+# ============================================
+# 文件数对账（find|wc -l 两侧相等即过）存在内容盲区：#2056 判例——分片失败后
+# green 里旧内容硬链接照样占位凑数，数量相等、内容陈旧 → SUCCESS + 切换 =
+# 部分页面旧内容静默上线。#50 已在传输层 fail-closed（分片失败中止发布），
+# 本门是对账层的内容级兜底：切换前按 .noda-manifest（新清单=切换契约）抽样
+# sha256 核对 green 侧文件内容，抽中不一致/目标侧哈希失败即拒绝切换
+# （fail-closed，绝不带伤切换）。
+# 抽样规模 STATIC_CONTENT_VERIFY_RATIO（百分比；0=关闭不建议；100=全量）：
+#   默认 3%（floor 32 / cap 400）。依据（2026-12-20 r4s 实测，iStoreOS aarch64
+#   BusyBox sha256sum）：
+#   - 纯哈希吞吐 ~35MB/s（640MiB/19s，管道喂零）；
+#   - green 挂载面（mmc ext4）随机小文件读 ~20ms/文件（200 文件 4s）；
+#   - 静态树以小文件为主 → 单文件均摊 ~25ms → cap 400 ≈ 10s；
+#   - Deploy ≤300s 门切 ~20s 给内容门：大差量班次传输已贴近门值（#2062：
+#     13,032 对象 293.5s），400×25ms 取一半余量；
+#   - 3% × nearby ~13k 树 ≈ 390 ≤ cap；floor 32 保证小产品（admin 几十对象）
+#     有最低检出面。
+#   实弹班超预算 → 调低比例（1% ≈ 130 文件 ~3.3s）并留档。
+# images 冻结面（#742）：out/ 与清单本不含 images，抽样再按 images/ 前缀
+#   双保险剔除——与现守卫同口径（16k images 不参与内容门）。
+_STATIC_CONTENT_GATE_RATIO_DEFAULT=3
+_STATIC_CONTENT_GATE_MIN=32
+_STATIC_CONTENT_GATE_MAX=400
+
+# _green_content_pick - 从清单随机抽 n 行（冻结产品剔 images/ 前缀）。
+# macOS BSD sort 无 -R——awk rand 打键 + 排序取前 n（可移植）。
+# 参数: $1=product $2=清单 $3=样本数 $4=输出样本文件（全行 <sha>  <./path> 格式）
+_green_content_pick()
+{
+    local product="$1" manifest="$2" n="$3" out_list="$4"
+    if _static_images_frozen "$product"; then
+        grep -v '  \./images/' "$manifest" > "$out_list" || true
+    else
+        cat "$manifest" > "$out_list"
+    fi
+    local total
+    total=$(wc -l < "$out_list" | tr -d ' ')
+    [ "$n" -gt "$total" ] && n=$total
+    if [ "$n" -lt "$total" ]; then
+        awk -v seed="$RANDOM-$$-$total" 'BEGIN { srand(seed) } { print rand() "\t" $0 }' "$out_list" \
+            | LC_ALL=C sort -k1,1 | head -n "$n" | cut -f2- > "$out_list.s"
+        mv "$out_list.s" "$out_list"
+    fi
+}
+
+# _green_content_verify - 内容校验门本体：抽样清单条目 → 目标侧一趟 sha256 →
+# 与清单逐条比对。任何不一致/文件缺失/目标侧哈希失败 = rc 1（fail-closed）。
+# 单趟执行（一条 ssh 内 cd+xargs 哈希全部样本，非逐文件往返——逐文件 ssh 往返
+# 每条 ~200ms 会把预算打爆）；样本经 stdin 喂 xargs（同绿目录控删 dchunk 先例）。
+# 参数: $1=product $2=本地清单（out/.noda-manifest） $3=green 目录（remote 模式
+#       下为 r4s 路径，拼入 ssh 命令串） $4=模式（remote=r4s 经 remote_exec /
+#       local=本机直哈希，macOS 无 coreutils 时 shasum 兜底）
+# 返回: 0=抽中全对；1=不一致或无法确认（不切换）
+_green_content_verify()
+{
+    local product="$1" manifest="$2" green_dir="$3" mode="${4:-remote}"
+    local ratio="${STATIC_CONTENT_VERIFY_RATIO:-$_STATIC_CONTENT_GATE_RATIO_DEFAULT}"
+    case "$ratio" in ''|*[!0-9]*) ratio=$_STATIC_CONTENT_GATE_RATIO_DEFAULT ;; esac
+    if [ "$ratio" -le 0 ]; then
+        log_warn "内容校验门已关闭（STATIC_CONTENT_VERIFY_RATIO=0）——切换无内容级防线（不建议，#51）"
+        return 0
+    fi
+    if [ ! -s "$manifest" ]; then
+        # ⚠️ 变量后接全角字符必须加大括号：bash 3.2 在 UTF-8 locale 下会把全角
+        # 括号字节连进变量名（unbound variable 假报；C locale 正常——Jenkins
+        # 环境未爆但本机/开发环境必炸，$manifest（ 形态禁用）
+        log_error "内容校验门：清单缺失/为空（${manifest}）——不切换"
+        return 1
+    fi
+    local total
+    total=$(wc -l < "$manifest" | tr -d ' ')
+    local n=$(( (total * ratio + 99) / 100 ))
+    [ "$n" -lt "$_STATIC_CONTENT_GATE_MIN" ] && n=$_STATIC_CONTENT_GATE_MIN
+    [ "$n" -gt "$_STATIC_CONTENT_GATE_MAX" ] && n=$_STATIC_CONTENT_GATE_MAX
+    local work
+    work=$(mktemp -d /tmp/noda-content-gate.XXXXXX) || { log_error "内容校验门：临时目录创建失败"; return 1; }
+    _green_content_pick "$product" "$manifest" "$n" "$work/sample"
+    local nsample
+    nsample=$(wc -l < "$work/sample" | tr -d ' ')
+    # 样本行 → 纯路径列。清单行定长格式 <64hex>␣␣<./path>，第 67 字符起为路径，
+    # 含空格路径安全（与清单 diff 的空格守卫同源认知）；comm 需有序输入
+    cut -c67- "$work/sample" | LC_ALL=C sort > "$work/sample.paths"
+    local sha_cmd got
+    if [ "$mode" = "local" ] && ! command -v sha256sum >/dev/null 2>&1; then
+        sha_cmd="shasum -a 256"   # macOS 本机无 coreutils sha256sum 时兜底（同为两空格格式）
+    else
+        sha_cmd="sha256sum"
+    fi
+    # xargs 部分失败 rc=123（个别文件缺失）不得清掉已产出的哈希——缺多少交给
+    # 下方 ngot≠nsample 判缺（|| : 只吞退出码，保留部分 stdout；ssh 全挂则
+    # stdout 为空，同样落入缺失败支）
+    if [ "$mode" = "remote" ]; then
+        got=$(remote_exec "cd $green_dir && xargs -r $sha_cmd" 120 < "$work/sample.paths" 2>/dev/null | tr -d '\r') || :
+    else
+        got=$( (cd "$green_dir" && xargs -r $sha_cmd) < "$work/sample.paths" 2>/dev/null | tr -d '\r') || :
+    fi
+    printf '%s\n' "$got" | sed '/^$/d' > "$work/got"
+    local ngot
+    ngot=$(wc -l < "$work/got" | tr -d ' ')
+    if [ "$ngot" -ne "$nsample" ]; then
+        cut -c67- "$work/got" | LC_ALL=C sort > "$work/got.paths"
+        local missing
+        missing=$(comm -23 "$work/sample.paths" "$work/got.paths" | head -5 | tr '\n' ' ')
+        log_error "内容校验门：目标侧哈希 ${ngot} 个 ≠ 抽样 ${nsample}（文件缺失/哈希失败：${missing:-输出为空}）——不切换（#51 fail-closed）"
+        rm -rf "$work"
+        return 1
+    fi
+    # 不一致检测：got 行哈希 vs 清单行哈希（按定长 64hex+两空格解析，空格路径安全）
+    local bad
+    bad=$(awk 'NR==FNR { m[substr($0, 67)] = substr($0, 1, 64); next }
+         { p = substr($0, 67); if (!(p in m) || m[p] != substr($0, 1, 64)) print p }' \
+            "$manifest" "$work/got" | head -5 | tr '\n' ' ')
+    if [ -n "$bad" ]; then
+        log_error "内容校验门：green 内容与清单哈希不符（#2056 内容盲区判例形态）：${bad}——不切换，主目录保持旧版（修复：r4s 删除 live/.noda-manifest 触发下一班全量 rsync 收敛）"
+        rm -rf "$work"
+        return 1
+    fi
+    rm -rf "$work"
+    log_info "内容校验门通过（${mode}）：抽样 ${nsample}/${total}（ratio ${ratio}%，sha256 全对）"
+    return 0
+}
+
 # _publish_static_to_prod_fs - prod fs 后端发布（#8：rsync 推送 + mv 蓝绿切换 +
 # cp -al 快照）。无中继/无 S3 凭据/无 mc 对账/无 vacuum 交互。绿目录全量 rsync
 # （--delete 收敛上次残留）→ 文件数对账（3 次收敛重试，不平绝不切换，对齐 s3
-# 蓝绿口径）→ 快照轮转 → mv 双跳切换 → 哨兵。参数: $1=product
+# 蓝绿口径）→ 内容校验门（#51 抽样 sha256）→ 快照轮转 → mv 双跳切换 → 哨兵。
+# 参数: $1=product
 _publish_static_to_prod_fs()
 {
     local product="$1"
@@ -3847,6 +3972,15 @@ _publish_static_to_prod_fs()
             return 1
         fi
         log_info "images 冻结守卫（fs prod）：green=${_img_green:-0} == live=${_img_live:-0}"
+    fi
+
+    # 内容校验门（#51）：数量对账之外的内容级兜底（#2056 判例：cp -al 绿目录
+    # 旧内容硬链接占位凑数、文件数相等照样切）——按新清单抽样 sha256 核对
+    # green 侧，抽中不符即拒绝切换（fail-closed，绝不带伤切换）。抽样预算依据
+    # 见 _green_content_verify 注释（默认 3%，floor 32 / cap 400）。
+    if ! _green_content_verify "$product" "$out_dir/.noda-manifest" "$root/$product-green" remote; then
+        log_error "绿目录内容校验失败（fs prod）——不切换，主目录保持旧版"
+        return 1
     fi
 
     # 发布前快照轮转（prev0=切换前版本）
@@ -3989,6 +4123,13 @@ _publish_static_to_stg_fs()
             return 1
         fi
         log_info "images 冻结守卫（fs stg）：green=${_img_green:-0} == live=${_img_live:-0}"
+    fi
+
+    # 内容校验门（#51）：同 prod fs 口径（本机哈希，shasum 兜底）——preprod
+    # 同样不带伤切换，stg 拦下的形态 prod 门不重复买单
+    if ! _green_content_verify "$product" "$out_dir/.noda-manifest" "$root/$product-green" local; then
+        log_error "绿目录内容校验失败（fs stg）——不切换，主目录保持旧版"
+        return 1
     fi
 
     _fs_snapshot_stg "$product"
