@@ -809,15 +809,13 @@ pipeline_test()
                 local _img_count
                 _img_count=$( (find "$apps_dir/nearby/web/public/images" -type f 2>/dev/null || true) | wc -l | tr -d ' ' )
                 log_info "images 回拉前置检查：本地 nearby/web/public/images = ${_img_count:-0} 文件（#742）"
+                # 退出码只告警不裁决（#2043 判例：脚本尾行条件表达式在非 dry-run 返回 1，
+                # 「成功拉齐 16,230 却被判失败」——落盘实查才是唯一事实源）
                 if ! bash "$apps_dir/scripts/fetch-images.sh"; then
-                    if [ "${_img_count:-0}" -lt 1000 ]; then
-                        log_error "images 回拉失败且本地树缺失（${_img_count:-0} 文件）——资产在盘守卫将红，fail-fast"
-                        return 1
-                    fi
-                    log_warn "images 回拉失败但本地树完整（${_img_count:-0} 文件）——降级告警继续"
+                    log_warn "fetch-images.sh 退出码非 0（详见上方输出）——以拉后落盘实查为准复核"
                 fi
-                # 拉后复核（#2042 判例：锁分支 exit 0「已在跑」被当成功——另一检出持锁回拉时
-                # 本检出仍 0 图，不带病进测试）：以实际落盘数为准，<1000 一律 fail-fast
+                # 拉后复核，唯一裁决点（#2042 判例：锁分支 exit 0「已在跑」被当成功——另一检出
+                # 持锁回拉时本检出仍 0 图；<1000 一律 fail-fast 不带病进测试）
                 local _img_count_after
                 _img_count_after=$( (find "$apps_dir/nearby/web/public/images" -type f 2>/dev/null || true) | wc -l | tr -d ' ' )
                 if [ "${_img_count_after:-0}" -lt 1000 ]; then
