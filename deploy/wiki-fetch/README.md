@@ -17,6 +17,13 @@ API 面走 docker 内网直连 noda-api-prod:3014（`NODA_API_BASE` 指 noda-net
 地址；公网路径被前沿 CF bot 规则 403——urllib 默认 UA，2026-12-16 实测——API
 调用已带自报 UA 作回退，但部署口径=内网）。取页面走公网（目标源站本来就在墙外）。
 
+退出语义（noda-apps#715 同型护栏，issue #48）：`0` 正常结束（至少取回一些页；
+队列为空 / dry-run 同为 0）；`1` 接口不可用、意外错误、或整轮没有取回任何页
+（含全部页取页失败）；`2` 令牌问题；`3` 仅 `--probe`：挑战页 / 取页失败。单页
+异常（如 SPA 二次导航打断 page.evaluate 的「Execution context was destroyed」）
+不崩轮：按取页失败上报服务端、记台账（url + 错误类 + 计数，summary 行
+「单页崩溃 / 崩溃页」）后继续下一页。
+
 合规红线（逐条复核口径）：**自报 UA**（缺省整串替换为声明式
 `noda-bot/1.0 (+https://noda.co.nz)`——headless 原生串带 HeadlessChrome 字样会被
 CF 403，2026-12-16 teara 对照实验实证；`WIKI_FETCH_UA=append` 可切回 Mac 版
