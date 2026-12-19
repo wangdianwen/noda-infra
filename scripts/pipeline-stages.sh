@@ -3710,12 +3710,13 @@ _publish_static_to_prod_fs()
     # 文件数对账：本地 find 计数 vs 目标 find 计数（本地 FS 强一致，重试纯兜底；
     # 不平重推幂等收敛，3 次后仍不平绝不切换）
     local src_objs objs attempt
-    local _gfind_ex=""
-    _static_images_frozen "$product" && _gfind_ex="-not -path '*/images/*'"
-    src_objs=$(find "$out_dir" -type f $_gfind_ex 2>/dev/null | wc -l | tr -d ' ')
+    # images 冻结（#742）：计数两侧过滤 images 子树。⚠️ 过滤必须在本机 grep 做：
+    # r4s BusyBox find 无 -not（#2044 判例：远程 -not 报错被 2>/dev/null 吞 → 目标 0）；
+    # 变量内带引号的模式经 bash 展开不重新解析引号（本地排除同样静默失效 → 源多算）
+    src_objs=$(find "$out_dir" -type f 2>/dev/null | grep -vE '(^|/)images/' | wc -l | tr -d ' ')
     objs=0
     for attempt in 1 2 3; do
-        objs=$(remote_exec "find $root/$product-green -type f $_gfind_ex 2>/dev/null | wc -l" 120 2>/dev/null | tr -d '[:space:]') || objs=0
+        objs=$(remote_exec "find $root/$product-green -type f 2>/dev/null" 120 2>/dev/null | grep -vE '(^|/)images/' | wc -l | tr -d '[:space:]') || objs=0
         [ -z "$objs" ] && objs=0
         if [ "$objs" -eq "$src_objs" ]; then
             break
@@ -3853,12 +3854,11 @@ _publish_static_to_stg_fs()
     fi
 
     local src_objs objs attempt
-    local _gfind_ex=""
-    _static_images_frozen "$product" && _gfind_ex="-not -path '*/images/*'"
-    src_objs=$(find "$out_dir" -type f $_gfind_ex 2>/dev/null | wc -l | tr -d ' ')
+    # images 冻结（#742）：计数两侧过滤 images 子树（本机 grep，同 prod fs 口径）
+    src_objs=$(find "$out_dir" -type f 2>/dev/null | grep -vE '(^|/)images/' | wc -l | tr -d ' ')
     objs=0
     for attempt in 1 2 3; do
-        objs=$(eval "find \"$root/$product-green\" -type f $_gfind_ex 2>/dev/null" | wc -l | tr -d ' ')
+        objs=$(find "$root/$product-green" -type f 2>/dev/null | grep -vE '(^|/)images/' | wc -l | tr -d ' ')
         if [ "$objs" -eq "$src_objs" ]; then
             break
         fi
