@@ -23,10 +23,12 @@
 - TOTP 本地算码（HMAC-SHA1/30s/6 位），避开窗口末尾（remaining<5s 用下一
   窗口码）；GYG「Remember this device 30 days」默认勾选减少 TOTP 频率。
 
-登录流（2026-12-18 会话实证）：
-- GYG：partner.getyourguide.com → partner-auth /u/login（邮箱→密码→回车
-  提交）→ /u/mfa-otp-challenge（TOTP；「Remember this device for 30 days」
-  复选框被 label 覆盖，须点 label 文字）→ 落 partner-analyzer（Looker）
+登录流（2026-12-18 会话实证；2026-12-19 实测修订入口）：
+- GYG：partner.getyourguide.com/en-us/login（营销站 Log in 链接——Cloudflare
+  挑战门把守，headless 直闯必挂，首装须 --login headed 过 CF）→
+  partner-auth /u/login（邮箱→密码→回车提交）→ /u/mfa-otp-challenge（TOTP；
+  「Remember this device for 30 days」复选框被 label 覆盖，须点 label 文字）
+  → 落 partner-analyzer（Looker）
 - Viator：partners.viator.com/login（输入框 name=email/password；回车不
   提交，须点 Sign in 按钮）→ Dashboard
 
@@ -116,7 +118,12 @@ LOGIN_TIMEOUT_MS = 60_000
 TOTP_WINDOW_MARGIN = 5  # TOTP 剩余 <5s 换下一窗口码（2026-12-18 会话做法）
 TOTP_PERIOD = 30
 
-GYG_LOGIN_URL = "https://partner.getyourguide.com/"
+# GYG 登录入口=营销站 Log in 链接（/en-us/login）：Cloudflare 挑战门把守，
+# headless 直闯必挂（2026-12-19 实测：挑战页 "Performing security
+# verification" 卡死，#username 永不出现）。首装/会话失效走 --login headed
+# 过 CF（cf_clearance 随 storage_state 落盘），无人值守日更复用该会话。
+# 根目录 partner.getyourguide.com/ 只是营销页（无登录表单），不可作入口。
+GYG_LOGIN_URL = "https://partner.getyourguide.com/en-us/login"
 VIATOR_LOGIN_URL = "https://partners.viator.com/login"
 
 # ---- 选择器常量（2026-12-18 实证登录链 + PROBE-PENDING 待钉死项）----
