@@ -21,6 +21,8 @@ need "LAYER=api 跳过（api 班不需要图）" '[ "${LAYER_FILTER:-all}" != "a
 need "仅 nearby/全仓回退切片" 'nearby|"")' "$S"
 need "fail-fast：树缺失时回拉失败即红" "fail-fast" "$S"
 need "树完整时降级告警不阻塞发版" "降级告警继续" "$S"
+need "拉后复核 fail-fast（锁跳过/静默失败兜底，#2042 判例）" "拉后复核不足" "$S"
+need "拉后复核通过日志" "拉后复核通过" "$S"
 
 echo "== 顺序守卫 =="
 # 回拉门必须落在 Node lint/test 之前（守卫测试消费图片资产）、Go 测试段之后（Go 面不消费图）
