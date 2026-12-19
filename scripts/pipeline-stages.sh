@@ -816,6 +816,15 @@ pipeline_test()
                     fi
                     log_warn "images 回拉失败但本地树完整（${_img_count:-0} 文件）——降级告警继续"
                 fi
+                # 拉后复核（#2042 判例：锁分支 exit 0「已在跑」被当成功——另一检出持锁回拉时
+                # 本检出仍 0 图，不带病进测试）：以实际落盘数为准，<1000 一律 fail-fast
+                local _img_count_after
+                _img_count_after=$( (find "$apps_dir/nearby/web/public/images" -type f 2>/dev/null || true) | wc -l | tr -d ' ' )
+                if [ "${_img_count_after:-0}" -lt 1000 ]; then
+                    log_error "images 拉后复核不足（${_img_count_after:-0} 文件 <1000，前置 ${_img_count:-0}）——守卫将红，fail-fast"
+                    return 1
+                fi
+                log_info "images 拉后复核通过：${_img_count_after:-0} 文件"
                 ;;
         esac
     fi
