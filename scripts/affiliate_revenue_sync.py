@@ -51,6 +51,14 @@ storage_state 路径（0600，报告只写路径不写内容）：
     python3 affiliate_revenue_sync.py --probe        # 探针：钉选择器（见下）
     python3 affiliate_revenue_sync.py --month 2026-11  # 覆盖目标月（调试）
 
+反爬突破泳道（issue-720-crawler 2026-12-19，逐级降级）：
+    ... --browser-channel chrome --headless false \
+        --user-data-dir ~/.noda/affiliate-crawler-profile   # 真 Chrome+常驻 profile
+    ... --browser-channel chrome                            # 同上但 headless（launchd 优先态）
+    ... --cdp-spawn                                         # 第三级：独立真 Chrome 9222 CDP
+    配 --platform gyg|viator 逐平台限次（每平台 ≤3 次/会话，失败即停不暴力重试）；
+    --no-alert 手动调试不发 TG；登录/取数证据截图落 ~/.config/noda/affiliate-revenue/evidence/
+
 选择器钉死流程（issue 约定：具体选择器实现期用探针脚本钉死并硬编码）：
     1) `--login` 落会话后跑 `--probe`：脚本在两后台分析/报表页 dump 候选
        瓦片/筛选器元素（tag/class/text 摘要）到 stdout（操作者本地自查）。
@@ -106,6 +114,19 @@ FX_BASE_URL = "https://api.frankfurter.dev/v1"  # ECB 参考汇率（adsense 同
 STATE_DIR = Path.home() / ".config" / "noda" / "affiliate-revenue"
 STORAGE_GYG = STATE_DIR / "storage-gyg.json"
 STORAGE_VIATOR = STATE_DIR / "storage-viator.json"
+SYNC_GATE_FILE = STATE_DIR / "last-sync-success-day"  # 一天最多同步一次闸
+
+# 真 Chrome 通道泳道（issue-720-crawler 2026-12-19）：内置 Chromium 指纹被
+# GYG CF Turnstile / Viator DataDome 拦死（#720 A 部判例）——真 Chrome 二进制
+# （channel='chrome'）+ 常驻 profile（登录态/「记住设备」cookie 常驻，Chrome
+# 自行加密落盘，非明文）。CDP 端口仅第三级降级用（独立 profile，非用户日常
+# 实例）；--disable-blink-features=AutomationControlled 使 navigator.webdriver
+# 回归真实浏览器值（CF/DataDome 强信号）。
+CRAWLER_PROFILE_DIR = Path.home() / ".noda" / "affiliate-crawler-profile"
+CDP_PROFILE_DIR = Path.home() / ".noda" / "affiliate-crawler-cdp"
+CDP_PORT = 9222
+EVIDENCE_DIR = STATE_DIR / "evidence"
+CHROME_APP = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 
 TG_ENV_CANDIDATES = [  # headroom-liveness/container-update-check 同源
     Path.home() / "project" / "website-gate" / "credentials" / "tg.env",
@@ -135,8 +156,19 @@ GYG_EMAIL_SELECTOR = "#username"
 GYG_PASSWORD_SELECTOR = "#password"
 GYG_OTP_SELECTOR = "#code"
 GYG_REMEMBER_LABEL_TEXT = "Remember this device for 30 days"  # 复选框被 label 覆盖，点 label 文字
-# 落地判定：离开 auth0 域进入 partner-analyzer（Looker）
-GYG_LANDED_URL_RE = r"partner-analyzer\.getyourguide\.com"
+# 落地判定：进入 partner-analyzer（2026-12-19 实测两种形态都存在：子域
+# partner-analyzer.getyourguide.com 与路径 partner.getyourguide.com/<loc>/
+# partner-analyzer——headed 真 Chrome 实测落后者；词串唯一，宽匹配安全）
+GYG_LANDED_URL_RE = r"partner-analyzer"
+# 会话有效性判据（_session_valid 用，与落地判定分开——判据来源 2026-12-19
+# History 实证）：有效会话访问 /en-us/login 被 SSO 链弹回门户，落点是
+# redirect-home / /en-us/（partner-analyzer 只是链路中途 <1s 的过路站，
+# 1s 轮询基本必漏——旧判据因此恒 False，见 #720 会话复用判例）。负向语义：
+# 命中=「在门户且脱离登录流」。排除 /en-us/login（还在登录页）与 ?code=
+# 回调（交换未完成，中途导航会打断 sess cookie 落盘）。
+GYG_SESSION_URL_RE = (
+    r"https://partner\.getyourguide\.com/"
+    r"(?!en-us/login)(?![^?]*\?(?:[^#]*&)?code=)")
 
 # GYG Analytics（Looker）：仪表盘 URL + 瓦片容器/标题/值选择器 + 月份筛选器
 # PROBE-PENDING（--probe dump 候选后钉死；空串=同步硬失败）
@@ -410,21 +442,202 @@ def _save_storage(context, path: Path) -> None:
     log(f"storage_state 已保存: {path}（0600）")
 
 
-def _session_valid(page, landed_re: str, login_url_hint: str) -> bool:
-    """打开入口页判定会话有效性：未被打回登录页=有效。"""
+def _persist_session_cookies(context, days: int = 30) -> int:
+    """persistent profile 会话续命桥（2026-12-19 判例）：Auth0 在
+    partner-auth 域下发的 SSO 会话 cookie 是 session cookie（expires=-1），
+    浏览器关闭即清、persistent profile 根本不落盘——结果每次启动都被打回
+    /u/login 全量重登（History 当日 6+ 轮完整登录链实证）。原地改写为
+    days 天持久后 Chrome 即刻落盘，下次启动走 SSO 静默复用。
+    返回改写条数；只动 session cookie，已持久的（sess/cf_clearance）不碰。"""
+    converted = 0
+    try:
+        cookies = context.cookies()
+    except Exception as exc:  # noqa: BLE001 — 桥接失败不阻断取数主链
+        log(f"WARN cookie 枚举失败（桥接跳过）: {type(exc).__name__}: {exc}")
+        return 0
+    for c in cookies:
+        # 会话级判定用 expires<=0（本机 Playwright cookies() 无 "session" 键，
+        # 2026-12-19 判例：按 session 键过滤恒空转 0 条）。
+        if c.get("expires", -1) > 0:
+            continue
+        patch = {k: c[k] for k in
+                 ("name", "value", "domain", "path", "httpOnly", "secure",
+                  "sameSite") if c.get(k) not in (None, "")}
+        patch["expires"] = int(time.time()) + days * 86400
+        try:
+            context.add_cookies([patch])
+            converted += 1
+        except Exception as exc:  # noqa: BLE001 — 单条失败跳过不致命
+            log(f"WARN cookie {c.get('name')}（{c.get('domain')}）"
+                f"持久化失败: {type(exc).__name__}: {exc}")
+    if converted:
+        log(f"会话级 cookie 已转持久 {converted} 条（{days} 天）"
+            f"——下次启动 SSO 静默复用")
+    return converted
+
+
+def shot(page, name: str, screenshot_dir: Path) -> str:
+    """证据截图：业务数字只落本机 evidence 目录（不进 TG/库），路径进日志。
+    截图失败不阻断取数主链路。"""
+    try:
+        screenshot_dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(screenshot_dir, 0o700)
+    except OSError:
+        pass
+    path = screenshot_dir / (
+        datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"-{name}.png")
+    try:
+        page.screenshot(path=str(path), full_page=True)
+        log(f"截图证据: {path}")
+    except Exception as exc:  # noqa: BLE001 — 截图失败不阻断取数
+        log(f"WARN 截图失败 {name}: {type(exc).__name__}: {exc}")
+        path = Path("")
+    return str(path)
+
+
+class BrowserSession:
+    """三级浏览器会话（逐级降级，指纹真实度递增）：
+
+    1. 默认（launchd 原路径）：内置 Chromium + storage_state。
+    2. --browser-channel chrome + --user-data-dir：真 Chrome 二进制 +
+       常驻 profile（launch_persistent_context；cookie 归宿在 profile，
+       跳过 storage_state；两平台共用一 context 按域隔离）。
+    3. --cdp-spawn / --cdp-endpoint：connect_over_cdp 复用独立真 Chrome
+       实例（退出只断连不杀远端）。
+
+    headed（--headless false）反爬通过率远高于 headless：登录首装用 headed，
+    通过后 headless 能过则 launchd 优先 headless（#720 泳道约定）。"""
+
+    AUTOMATION_OFF = "--disable-blink-features=AutomationControlled"
+
+    def __init__(self, pw, channel: str = "", headless: bool = True,
+                 user_data_dir: str = "", cdp_endpoint: str = "",
+                 cdp_spawn: bool = False) -> None:
+        self.persistent = False
+        self.spawned_proc: subprocess.Popen | None = None
+        self._ctx = None
+        self._close = None
+        self._closed = False
+        if cdp_spawn and not cdp_endpoint:
+            self._spawn_chrome()
+            cdp_endpoint = f"http://127.0.0.1:{CDP_PORT}"
+        if cdp_endpoint:
+            self._browser = pw.chromium.connect_over_cdp(
+                cdp_endpoint, timeout=NAV_TIMEOUT_MS)
+            self._ctx = (self._browser.contexts[0] if self._browser.contexts
+                         else self._browser.new_context())
+            self.persistent = True  # cookie 归宿在远端浏览器本身
+            self._close = self._browser.close  # 只断连，不杀远端 Chrome
+            log(f"CDP 连接: {cdp_endpoint}")
+        elif user_data_dir:
+            udd = Path(user_data_dir).expanduser()
+            udd.mkdir(parents=True, exist_ok=True)
+            os.chmod(udd, 0o700)
+            self._ctx = pw.chromium.launch_persistent_context(
+                str(udd), channel=channel or None, headless=headless,
+                args=[self.AUTOMATION_OFF])
+            self.persistent = True
+            self._close = self._ctx.close
+            log(f"persistent profile: {udd}（channel={channel or 'chromium'}"
+                f" headless={headless}）")
+        else:
+            self._browser = pw.chromium.launch(channel=channel or None,
+                                               headless=headless,
+                                               args=[self.AUTOMATION_OFF])
+            self._close = self._browser.close
+
+    def _spawn_chrome(self) -> None:
+        """第三级降级：9222 调试口拉起独立真 Chrome 实例（独立 profile，
+        非用户日常实例；headed）。退出时随 BrowserSession.close 一并回收。"""
+        CDP_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+        os.chmod(CDP_PROFILE_DIR, 0o700)
+        self.spawned_proc = subprocess.Popen(
+            [CHROME_APP, f"--remote-debugging-port={CDP_PORT}",
+             f"--user-data-dir={CDP_PROFILE_DIR}", "--no-first-run",
+             "--no-default-browser-check", self.AUTOMATION_OFF, "about:blank"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            POLITE.wait()
+            try:
+                with urllib.request.urlopen(
+                        f"http://127.0.0.1:{CDP_PORT}/json/version",
+                        timeout=2) as resp:
+                    resp.read()
+                log(f"CDP Chrome 已就绪（pid={self.spawned_proc.pid} "
+                    f"profile={CDP_PROFILE_DIR}）")
+                return
+            except OSError:
+                time.sleep(1.0)
+        raise SyncError("CDP Chrome 20s 内未就绪（9222 端口无响应）")
+
+    def make_ctx(self, storage: Path):
+        """persistent/CDP 模式共用同一 context（按域隔离互不污染）；
+        launchd 原路径按 storage_state 新建。"""
+        if self._ctx is not None:
+            return self._ctx
+        return self._browser.new_context(
+            storage_state=str(storage) if storage.is_file() else None)
+
+    def save_storage(self, ctx, path: Path) -> None:
+        """storage_state 只在 launchd 原路径有意义；persistent/CDP 的 cookie
+        已常驻 profile/远端，导出反而制造第二份敏感落盘——改为会话 cookie
+        持久桥（滚动续命，Auth0 SSO cookie 每次取数后重新钉 30 天）。"""
+        if self.persistent:
+            _persist_session_cookies(ctx)
+            return
+        _save_storage(ctx, path)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            if self._close:
+                self._close()
+        finally:
+            if self.spawned_proc is not None:
+                self.spawned_proc.terminate()
+                try:
+                    self.spawned_proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self.spawned_proc.kill()
+
+
+def _session_valid(page, session_url_re: str, login_url_hint: str) -> bool:
+    """打开登录入口判定会话有效性：被 SSO 链弹回门户（URL 命中
+    session_url_re）=有效；登录表单一出现=确定无效提前返回（省一次凭据
+    提交）；轮询窗口内仍困在登录流=无效。
+
+    GYG 弹回链多跳且慢（2026-12-19 History 实证 /en-us/login→authorize→
+    resume→?code→redirect-home→/en-us/，每跳约 1s），轮询 12s 留足余量；
+    CF 挑战卡门也走超时=无效分支，交由登录链取证硬失败。"""
     page.goto(login_url_hint, wait_until="domcontentloaded",
               timeout=NAV_TIMEOUT_MS)
-    page.wait_for_timeout(3_000)
-    return re.search(landed_re, page.url) is not None
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        if re.search(session_url_re, page.url):
+            return True
+        if page.locator("#username, input[name='email']").count() > 0:
+            return False
+        page.wait_for_timeout(1_000)
+    return False
 
 
-def gyg_login(page, creds: GyxCredentials) -> None:
+def gyg_login(page, creds: GyxCredentials, screenshot_dir: Path = EVIDENCE_DIR) -> None:
     """GYG 登录链（2026-12-18 实证）：/u/login 邮箱→密码→回车 → OTP 页
-    TOTP + 点 label 文字勾记住设备 → 落 partner-analyzer。"""
+    TOTP + 点 label 文字勾记住设备 → 落 partner-analyzer。
+    表单不出现（反爬拦）时先落失败现场截图再抛——证据面。"""
     log("GYG 登录开始")
     page.goto(GYG_LOGIN_URL, wait_until="domcontentloaded",
               timeout=NAV_TIMEOUT_MS)
-    page.wait_for_selector(GYG_EMAIL_SELECTOR, timeout=LOGIN_TIMEOUT_MS)
+    try:
+        page.wait_for_selector(GYG_EMAIL_SELECTOR, timeout=LOGIN_TIMEOUT_MS)
+    except Exception:  # noqa: BLE001 — 反爬拦死现场先取证再硬失败
+        shot(page, "gyg-login-blocked", screenshot_dir)
+        log(f"FAIL GYG 登录表单未出现（page url={page.url[:100]} title="
+            f"{page.title()[:60]!r}）——反爬挑战未通过")
+        raise
     page.fill(GYG_EMAIL_SELECTOR, creds.gyg_email)
     POLITE.wait()
     page.fill(GYG_PASSWORD_SELECTOR, creds.gyg_password)
@@ -450,13 +663,20 @@ def gyg_login(page, creds: GyxCredentials) -> None:
     log(f"GYG 登录完成 → {page.url[:80]}")
 
 
-def viator_login(page, creds: GyxCredentials) -> None:
+def viator_login(page, creds: GyxCredentials,
+                 screenshot_dir: Path = EVIDENCE_DIR) -> None:
     """Viator 登录链（2026-12-18 实证）：name=email/password；回车不提交，
-    点 Sign in 按钮。无 MFA。"""
+    点 Sign in 按钮。无 MFA。表单不出现（DataDome 拦）时先取证再硬失败。"""
     log("Viator 登录开始")
     page.goto(VIATOR_LOGIN_URL, wait_until="domcontentloaded",
               timeout=NAV_TIMEOUT_MS)
-    page.wait_for_selector(VIATOR_EMAIL_SELECTOR, timeout=LOGIN_TIMEOUT_MS)
+    try:
+        page.wait_for_selector(VIATOR_EMAIL_SELECTOR, timeout=LOGIN_TIMEOUT_MS)
+    except Exception:  # noqa: BLE001 — 反爬拦死现场先取证再硬失败
+        shot(page, "viator-login-blocked", screenshot_dir)
+        log(f"FAIL Viator 登录表单未出现（page url={page.url[:100]}）"
+            f"——DataDome/风控未通过")
+        raise
     page.fill(VIATOR_EMAIL_SELECTOR, creds.viator_email)
     POLITE.wait()
     page.fill(VIATOR_PASSWORD_SELECTOR, creds.viator_password)
@@ -560,32 +780,45 @@ def viator_fetch(page, month: str) -> PlatformFetch:
                          bookings=parse_count(tiles["bookings"]))
 
 
-def gyg_portal(context, page, creds: GyxCredentials | None) -> None:
-    """确保 GYG 会话：storage_state 有效即复用；失效须凭据登录（无人值守
-    失败则提示 --login 手动前置）。"""
-    if STORAGE_GYG.is_file() and _session_valid(page, GYG_LANDED_URL_RE,
-                                                GYG_LOGIN_URL):
-        log("GYG 会话有效（storage_state 复用）")
+def gyg_portal(context, page, creds: GyxCredentials | None,
+               use_storage_state: bool = True) -> None:
+    """确保 GYG 会话：storage_state/persistent profile 有效即复用；失效须凭据
+    登录（无人值守失败则提示 --login 手动前置）。"""
+    shortcut = STORAGE_GYG.is_file() if use_storage_state else True
+    if shortcut and _session_valid(page, GYG_SESSION_URL_RE, GYG_LOGIN_URL):
+        log("GYG 会话有效（"
+            + ("storage_state" if use_storage_state else "persistent profile")
+            + " 复用）")
         return
     if creds is None:
         raise SyncError(
             f"GYG 会话失效且未带凭据——在 Mac mini 跑 `--login` 手动落会话"
             f"（storage_state: {STORAGE_GYG}）")
     gyg_login(page, creds)
-    _save_storage(context, STORAGE_GYG)
+    if use_storage_state:
+        _save_storage(context, STORAGE_GYG)
+    else:
+        _persist_session_cookies(context)  # SSO 会话 cookie 落盘（复用命门）
 
 
-def viator_portal(context, page, creds: GyxCredentials | None) -> None:
-    if STORAGE_VIATOR.is_file() and _session_valid(page, VIATOR_LANDED_URL_RE,
-                                                   VIATOR_LOGIN_URL):
-        log("Viator 会话有效（storage_state 复用）")
+def viator_portal(context, page, creds: GyxCredentials | None,
+                  use_storage_state: bool = True) -> None:
+    shortcut = STORAGE_VIATOR.is_file() if use_storage_state else True
+    if shortcut and _session_valid(page, VIATOR_LANDED_URL_RE,
+                                   VIATOR_LOGIN_URL):
+        log("Viator 会话有效（"
+            + ("storage_state" if use_storage_state else "persistent profile")
+            + " 复用）")
         return
     if creds is None:
         raise SyncError(
             f"Viator 会话失效且未带凭据——跑 `--login` 手动落会话"
             f"（storage_state: {STORAGE_VIATOR}）")
     viator_login(page, creds)
-    _save_storage(context, STORAGE_VIATOR)
+    if use_storage_state:
+        _save_storage(context, STORAGE_VIATOR)
+    else:
+        _persist_session_cookies(context)
 
 
 # ------------------------------------------------------------- probe 模式 ----
@@ -615,6 +848,67 @@ def probe_dump(page, url: str, portal: str) -> None:
                 " ? e.className.baseVal : String(e.className || '')")
             cls_snip = str(cls)[:70]
             print(f"  [{hint}] testid={attrs!r} class={cls_snip!r} text={txt!r}")
+    # 页面链接（发现 Analytics/Dashboard/Reports/Exports 入口 URL 用）
+    try:
+        links = page.evaluate(
+            "() => Array.from(document.querySelectorAll('a[href]'))"
+            ".map(a => (a.innerText || '').trim().slice(0, 50) + ' :: ' + a.href)"
+            ".slice(0, 100)")
+        if links:
+            print(f"  -- links ({len(links)}) --")
+            for l in links:
+                print(f"    {l}")
+    except Exception:  # noqa: BLE001 — 链接枚举失败不致命
+        pass
+    # iframe 枚举（Looker 嵌 iframe 是 #720 已知形态）+ 帧内候选瓦片/正文
+    try:
+        for f in page.frames:
+            if f.url in ("about:blank",) or "usercentrics" in f.url:
+                continue
+            if len(page.frames) > 1:
+                print(f"  -- frame {f.name!r} :: {f.url[:120]} --")
+            # 帧内瓦片候选（Looker tile/vis 类）
+            fhints = ["[data-testid]", "[class*=tile]", "[class*=Tile]",
+                      "[class*=vis]", "[class*=Title]", "[class*=title]"]
+            fseen: set[str] = set()
+            for hint in fhints:
+                try:
+                    els = f.locator(hint).all()[:60]
+                except Exception:  # noqa: BLE001 — 跨域帧不可枚举
+                    continue
+                for el in els:
+                    txt = " ".join((el.inner_text() or "").split())[:90]
+                    if not txt or txt in fseen:
+                        continue
+                    fseen.add(txt)
+                    cls = el.evaluate(
+                        "e => (e.className && e.className.baseVal !== undefined)"
+                        " ? e.className.baseVal : String(e.className || '')")
+                    print(f"    [{hint}] class={str(cls)[:70]!r} text={txt!r}")
+            # 帧内正文摘要（找 Income/Bookings 词形与数值排布）
+            try:
+                body_txt = " ".join(
+                    (f.locator("body").inner_text() or "").split())
+                if body_txt:
+                    print(f"    [body] {body_txt[:4000]!r}")
+            except Exception:  # noqa: BLE001
+                pass
+            # Looker 帧内表格逐格 dump（Breakdown 等数据表）
+            if "looker" in f.url:
+                try:
+                    for tbl in f.locator("table").all()[:5]:
+                        print("    -- table --")
+                        for row in tbl.locator("tr").all()[:30]:
+                            cells = row.locator("th,td").all()
+                            vals = []
+                            for c in cells[:14]:
+                                vals.append(" ".join(
+                                    (c.inner_text() or "").split())[:24])
+                            print("      | " + " | ".join(vals))
+                except Exception:  # noqa: BLE001
+                    pass
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # --------------------------------------------------------------- 主流程 ----
@@ -629,76 +923,157 @@ def last_completed_month(now: datetime | None = None) -> str:
     return prev.strftime("%Y-%m")
 
 
-def run_sync(month: str, dry_run: bool, creds: GyxCredentials | None) -> int:
-    from playwright.sync_api import sync_playwright
-
+def run_sync(month: str, dry_run: bool, creds: GyxCredentials | None,
+             session: BrowserSession, platform: str = "both",
+             screenshot_dir: Path = EVIDENCE_DIR) -> int:
     gyg: PlatformFetch | None = None
     via: PlatformFetch | None = None
     rate = 0.0
     rate_date = ""
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=True)
-        try:
-            ctx = browser.new_context(storage_state=str(STORAGE_GYG)
-                                      if STORAGE_GYG.is_file() else None)
-            page = ctx.new_page()
-            gyg_portal(ctx, page, creds)
-            gyg = gyg_fetch(page, month)
-            POLITE.wait()
-            # 保存 GYG 侧最新会话态（记住设备滚动续期）
-            _save_storage(ctx, STORAGE_GYG)
+    use_storage = not session.persistent
+    # session 生命周期归 main（finally 统一 close；异常路径也回收 spawned CDP）
+    if platform in ("both", "gyg"):
+        ctx = session.make_ctx(STORAGE_GYG)
+        page = ctx.new_page()
+        gyg_portal(ctx, page, creds, use_storage_state=use_storage)
+        gyg = gyg_fetch(page, month)
+        shot(page, f"gyg-analytics-{month}", screenshot_dir)
+        POLITE.wait()
+        # 保存 GYG 侧最新会话态（记住设备滚动续期；仅 storage_state 路径）
+        session.save_storage(ctx, STORAGE_GYG)
+        if ctx is not session._ctx:
             ctx.close()
 
-            ctx = browser.new_context(storage_state=str(STORAGE_VIATOR)
-                                      if STORAGE_VIATOR.is_file() else None)
-            page = ctx.new_page()
-            viator_portal(ctx, page, creds)
-            via = viator_fetch(page, month)
-            _save_storage(ctx, STORAGE_VIATOR)
+    if platform in ("both", "viator"):
+        ctx = session.make_ctx(STORAGE_VIATOR)
+        page = ctx.new_page()
+        viator_portal(ctx, page, creds, use_storage_state=use_storage)
+        via = viator_fetch(page, month)
+        shot(page, f"viator-dashboard-{month}", screenshot_dir)
+        session.save_storage(ctx, STORAGE_VIATOR)
+        if ctx is not session._ctx:
             ctx.close()
-        finally:
-            browser.close()
 
-    assert gyg is not None and via is not None
-    # GYG USD→NZD（frankfurter 月末，adsense 同口径）；Viator NZD 直录
+    # 单平台模式允许部分成功（手动泳道逐平台取数用）；launchd 默认 both 必须
+    # 两平台齐才写库（任一失败已在上方抛 SyncError=零写库口径不变）。
+    if dry_run:
+        if gyg is None and via is None:
+            raise SyncError("两平台均未取到数（dry-run 无可输出）")
+        rows: list[tuple[str, float]] = []
+        if gyg is not None:
+            rate, rate_date = usd_nzd_month_end(month)
+            gyg_nzd = round(gyg.commission * rate, 2)
+            log(f"{month} GYG income=US${gyg.commission:.2f} × "
+                f"{rate:.4f}({rate_date}) = NZ${gyg_nzd:.2f} / "
+                f"bookings={gyg.bookings}")
+            rows += [(METRIC_GYG_COMMISSION, gyg_nzd),
+                     (METRIC_GYG_BOOKINGS, float(gyg.bookings))]
+        if via is not None:
+            log(f"{month} Viator commission=NZ${via.commission:.2f} "
+                f"/ bookings={via.bookings}")
+            rows += [(METRIC_VIATOR_COMMISSION, round(via.commission, 2)),
+                     (METRIC_VIATOR_BOOKINGS, float(via.bookings))]
+        print("---- dry-run SQL（未写库）----")
+        print(upsert_sql(month, rows))
+        return 0
+    # 正式写库：两平台必须齐（launchd 语义——部分成功=硬失败不写）
+    if gyg is None or via is None:
+        raise SyncError(f"正式写库要求两平台齐备（gyg={'ok' if gyg else '缺'} "
+                        f"viator={'ok' if via else '缺'}）")
     rate, rate_date = usd_nzd_month_end(month)
     gyg_nzd = round(gyg.commission * rate, 2)
+    log(f"{month} GYG income=US${gyg.commission:.2f} × {rate:.4f}({rate_date}) "
+        f"= NZ${gyg_nzd:.2f} / bookings={gyg.bookings}")
+    log(f"{month} Viator commission=NZ${via.commission:.2f} "
+        f"/ bookings={via.bookings}")
     rows = [
         (METRIC_GYG_COMMISSION, gyg_nzd),
         (METRIC_VIATOR_COMMISSION, round(via.commission, 2)),
         (METRIC_GYG_BOOKINGS, float(gyg.bookings)),
         (METRIC_VIATOR_BOOKINGS, float(via.bookings)),
     ]
-    log(f"{month} GYG income=US${gyg.commission:.2f} × {rate:.4f}({rate_date}) "
-        f"= NZ${gyg_nzd:.2f} / bookings={gyg.bookings}")
-    log(f"{month} Viator commission=NZ${via.commission:.2f} "
-        f"/ bookings={via.bookings}")
-    sql = upsert_sql(month, rows)
-    if dry_run:
-        print("---- dry-run SQL（未写库）----")
-        print(sql)
-        return 0
-    db_write(sql)
+    db_write(upsert_sql(month, rows))
     return 0
 
 
-def run_login() -> int:
-    """headed 手动登录落会话（launchd 前置步骤；CF/风控/TOTP 时机兜底）。"""
-    from playwright.sync_api import sync_playwright
+def run_login(creds: GyxCredentials, session: BrowserSession,
+              platform: str = "both",
+              screenshot_dir: Path = EVIDENCE_DIR) -> int:
+    """headed 手动登录落会话（launchd 前置步骤；CF/风控/TOTP 时机兜底）。
+    persistent/CDP 会话 cookie 常驻 profile，不导出 storage_state。"""
+    if creds is None:
+        raise SyncError("run_login 必须带凭据（Doppler 取键失败见上方日志）")
+    use_storage = not session.persistent
+    ctx = session.make_ctx(STORAGE_GYG)
+    page = ctx.new_page()
+    if platform in ("both", "gyg"):
+        gyg_portal(ctx, page, creds, use_storage_state=use_storage)
+        shot(page, "gyg-landed", screenshot_dir)
+    if platform in ("both", "viator"):
+        viator_portal(ctx, page, creds, use_storage_state=use_storage)
+        shot(page, "viator-landed", screenshot_dir)
+    log("登录会话已落定（storage_state 路径落盘 / persistent 路径常驻 profile）")
+    return 0
 
-    creds = load_credentials()
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch(headless=False)
-        ctx = browser.new_context()
+
+def run_probe(creds: GyxCredentials | None, session: BrowserSession,
+              platform: str = "both", screenshot_dir: Path = EVIDENCE_DIR,
+              probe_url: str = "") -> int:
+    """探针：登录会话下 dump 候选瓦片/筛选器 + 页面链接（钉死选择器与发现
+    仪表 URL 用）。仅操作者本地自查（含业务数字，不进 TG/库）。"""
+    use_storage = not session.persistent
+    targets: list[tuple[str, str]] = []
+    if platform in ("both", "gyg"):
+        url = (probe_url if (probe_url and platform == "gyg")
+               else (GYG_ANALYTICS_URL
+                     or "https://partner.getyourguide.com/en-us/partner-analyzer"))
+        targets.append((url, "GYG"))
+    if platform in ("both", "viator"):
+        url = (probe_url if (probe_url and platform == "viator")
+               else (VIATOR_DASHBOARD_URL or "https://partners.viator.com/"))
+        targets.append((url, "Viator"))
+    for url, name in targets:
+        storage = STORAGE_GYG if name.startswith("GYG") else STORAGE_VIATOR
+        ctx = session.make_ctx(storage)
         page = ctx.new_page()
-        gyg_login(page, creds)
-        _save_storage(ctx, STORAGE_GYG)
-        page2 = ctx.new_page()
-        viator_login(page2, creds)
-        _save_storage(ctx, STORAGE_VIATOR)
-        browser.close()
-    log("两平台会话已落盘；launchd 全自动复用生效")
+        if name.startswith("GYG"):
+            gyg_portal(ctx, page, creds, use_storage_state=use_storage)
+        else:
+            viator_portal(ctx, page, creds, use_storage_state=use_storage)
+        probe_dump(page, url, name)
+        shot(page, f"probe-{name.lower()}", screenshot_dir)
+        if ctx is not session._ctx:
+            ctx.close()
     return 0
+
+
+def _nz_today() -> str:
+    """NZ 本地日历日（闸的口径=launchd 排班时区）。"""
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("Pacific/Auckland")).strftime("%Y-%m-%d")
+    except Exception:  # noqa: BLE001 — 无 tzdata 退化本机日期
+        return datetime.now().strftime("%Y-%m-%d")
+
+
+def _sync_gate_open() -> bool:
+    """「一天最多同步一次」闸（2026-12-19 业主定，防重复触发打爆 GYG 反爬
+    预算）：当日已成功同步=直接跳过。只闸同步主链路（含 dry-run）；
+    --login/--probe 是调试工具不闸；--force 覆盖。"""
+    if SYNC_GATE_FILE.is_file() and SYNC_GATE_FILE.read_text().strip() == _nz_today():
+        log(f"今日（{_nz_today()}）同步已执行——一天最多一次闸拦下"
+            f"（--force 可覆盖）")
+        return False
+    return True
+
+
+def _sync_gate_mark() -> None:
+    try:
+        ensure_state_dir()
+        SYNC_GATE_FILE.write_text(_nz_today())
+        log(f"同步闸已记账：{_nz_today()}")
+    except OSError as exc:
+        log(f"WARN 同步闸状态文件写失败（重复执行风险）: {exc}")
 
 
 def main() -> int:
@@ -709,53 +1084,81 @@ def main() -> int:
     ap.add_argument("--probe", action="store_true",
                     help="探针：dump 两后台候选选择器（钉死常量用）")
     ap.add_argument("--month", help="覆盖目标月 YYYY-MM（默认上一完成月）")
+    # ---- 反爬突破泳道（issue-720-crawler 2026-12-19）----
+    ap.add_argument("--browser-channel", default="",
+                    choices=["", "chrome"],
+                    help="浏览器通道：空=内置 Chromium（launchd 默认）；"
+                         "chrome=本机真 Chrome 二进制（指纹真实度↑）")
+    ap.add_argument("--headless", default="true", choices=["true", "false"],
+                    help="无头（默认 true）；反爬登录首装建议 --headless false")
+    ap.add_argument("--user-data-dir", default="",
+                    help=f"持久 profile 目录（默认空=storage_state；反爬泳道"
+                         f"用 {CRAWLER_PROFILE_DIR}）")
+    ap.add_argument("--cdp-endpoint", default="",
+                    help=f"connect_over_cdp 端点（第三级降级，例 "
+                         f"http://127.0.0.1:{CDP_PORT}）")
+    ap.add_argument("--cdp-spawn", action="store_true",
+                    help=f"先拉起独立真 Chrome（9222 调试口，profile="
+                         f"{CDP_PROFILE_DIR}）再 CDP 连接；退出自动回收")
+    ap.add_argument("--platform", default="both",
+                    choices=["both", "gyg", "viator"],
+                    help="只跑一个平台（登录限次/逐平台取数用；默认 both）")
+    ap.add_argument("--screenshot-dir", default=str(EVIDENCE_DIR),
+                    help=f"证据截图目录（默认 {EVIDENCE_DIR}）")
+    ap.add_argument("--probe-url", default="",
+                    help="探针改 dump 任意 URL（配 --platform 定向；钉选择器用）")
+    ap.add_argument("--no-alert", action="store_true",
+                    help="失败不发 TG 告警（手动调试泳道用；launchd 勿用）")
+    ap.add_argument("--force", action="store_true",
+                    help="绕过「一天最多同步一次」闸（重跑/调试用）")
     args = ap.parse_args()
 
     month = args.month or last_completed_month()
-    try:
-        if args.login:
-            return run_login()
-        # probe 且两平台会话均已落盘时可不带凭据（其余一律现取）
-        both_sessions = STORAGE_GYG.is_file() and STORAGE_VIATOR.is_file()
-        creds: GyxCredentials | None = None if (args.probe and both_sessions) \
-            else load_credentials()
-        if args.probe:
-            from playwright.sync_api import sync_playwright
+    channel = args.browser_channel
+    headless = args.headless != "false"
+    screenshot_dir = Path(args.screenshot_dir).expanduser()
 
-            targets = []
-            if GYG_ANALYTICS_URL:
-                targets.append((GYG_ANALYTICS_URL, "GYG"))
-            else:
-                targets.append((GYG_LOGIN_URL, "GYG(登录后导航到 Analytics 仪表再 dump)"))
-            if VIATOR_DASHBOARD_URL:
-                targets.append((VIATOR_DASHBOARD_URL, "Viator"))
-            else:
-                targets.append(("https://partners.viator.com/", "Viator(Dashboard)"))
-            with sync_playwright() as pw:
-                browser = pw.chromium.launch(headless=True)
-                for url, name in targets:
-                    storage = STORAGE_GYG if name.startswith("GYG") else STORAGE_VIATOR
-                    ctx = browser.new_context(
-                        storage_state=str(storage) if storage.is_file() else None)
-                    page = ctx.new_page()
-                    if name.startswith("GYG"):
-                        gyg_portal(ctx, page, creds)
-                    else:
-                        viator_portal(ctx, page, creds)
-                    probe_dump(page, url, name)
-                    ctx.close()
-                browser.close()
-            return 0
-        return run_sync(month, args.dry_run, creds)
-    except SyncError as exc:
+    def on_fail(exc: Exception, prefix: str) -> None:
         log(f"FAIL {exc}")
-        tg_alert(f"[affiliate-revenue] 同步失败（{month}）\n{exc}\n"
+        if args.no_alert:
+            log("（--no-alert：TG 告警按手动调试口径跳过）")
+            return
+        tg_alert(f"[affiliate-revenue] {prefix}（{month}）\n{exc}\n"
                  f"ops_metrics 未写入脏数（硬失败口径）")
+
+    try:
+        if not (args.login or args.probe or args.force) and not _sync_gate_open():
+            return 0  # 一天最多一次闸：不启动浏览器直接退出
+        from playwright.sync_api import sync_playwright
+        creds: GyxCredentials | None = None
+        if not (args.probe and not args.user_data_dir and not args.cdp_endpoint
+                and not args.cdp_spawn
+                and STORAGE_GYG.is_file() and STORAGE_VIATOR.is_file()):
+            creds = load_credentials()
+        with sync_playwright() as pw:
+            session = BrowserSession(
+                pw, channel=channel, headless=headless,
+                user_data_dir=args.user_data_dir,
+                cdp_endpoint=args.cdp_endpoint, cdp_spawn=args.cdp_spawn)
+            try:
+                if args.login:
+                    return run_login(creds, session, args.platform,
+                                     screenshot_dir)
+                if args.probe:
+                    return run_probe(creds, session, args.platform,
+                                     screenshot_dir, args.probe_url)
+                rc = run_sync(month, args.dry_run, creds, session,
+                              args.platform, screenshot_dir)
+                if rc == 0 and not args.dry_run:
+                    _sync_gate_mark()  # 真同步成功才记账（dry-run 不算）
+                return rc
+            finally:
+                session.close()  # 成功/异常路径统一回收（幂等）
+    except SyncError as exc:
+        on_fail(exc, "同步失败")
         return 1
     except Exception as exc:  # noqa: BLE001 — 顶层兜底：任何异常=告警+非 0
-        log(f"FAIL 未预期异常: {type(exc).__name__}: {exc}")
-        tg_alert(f"[affiliate-revenue] 同步失败（{month}）"
-                 f"{type(exc).__name__}: {exc}\nops_metrics 未写入脏数")
+        on_fail(exc, f"同步失败 {type(exc).__name__}")
         return 1
 
 
