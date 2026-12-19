@@ -276,7 +276,16 @@ pipeline {
                 // run 跑——构建机不装 golangci 二进制，版本钉死不漂移；module/build
                 // cache 挂持久卷，二次构建增量命中）+ api/smoke 守卫（W-01/02/04）。
                 // 原 Test 之后独立 stage 迁入：lint 违例在 ~1m 处止损，不再先烧
-                // 10-17m 测试/构建才红。static 层纯前端无 Go 面整段跳过。
+                // 10-17m 测试/构建才红。
+                // #755（2026-12-20）：lint 对全部层生效（含 static）——原 static 层
+                // 整段跳过，gofmt 违规代码可滞留 main 到首个 api 班才爆（#2053 判例：
+                // #682 接线批 3 文件 gofmt 违规经 static 班无门入 main）。本 job 直发
+                // main（#708 撤审批），Test stage 即 merge 门：任何层违规不进 main。
+                // static 班付 ~1m lint（golangci 持久缓存热，实际秒级~分钟级）+
+                // api/smoke 守卫（宿主 go，秒级），换「违规不进 main」全层语义。
+                // golangci formatters.gofmt + linters.govet 双覆盖（.golangci.yml），
+                // 与 issue 要求的 gofmt -l / go vet 同口径且超集（12 模块含
+                // ./api/... 与 ./admin/api/...）。
                 // #708 二阶：lint 与 pipeline_test 并发（后台 & + wait 双收）——
                 // 两者失败语义独立且都必须绿，wait 逐一收码；pipeline_test 先失败
                 // 时 set -e 即刻终止本步（后台 lint 由 Jenkins 进程树回收，班次
@@ -291,20 +300,18 @@ pipeline {
                     sh '''
                         source "$WORKSPACE/scripts/lib/log.sh"
                         source "$WORKSPACE/scripts/pipeline-stages.sh"
-                        LINT_PID=""
-                        if [ "${LAYER}" != "static" ]; then
-                            pipeline_lint_go "$WORKSPACE/noda-apps" &
-                            LINT_PID=$!
-                        fi
+                        # #755：Go lint 全层生效（含 static）——static 班不再跳过，
+                        # 违规代码在 Test stage 即红，不进 main（golangci 12 模块
+                        # pattern 含 ./api/... 与 ./admin/api/...）
+                        pipeline_lint_go "$WORKSPACE/noda-apps" &
+                        LINT_PID=$!
                         export PATH="$HOME/.nvm/versions/node/v24.12.0/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
                         export LAYER_FILTER="${LAYER}"
                         export PRODUCT_FILTER="${PRODUCT}"
                         export SSH_KEY_FILE
                         cd "$WORKSPACE/noda-apps"
                         pipeline_test "$PWD"
-                        if [ -n "$LINT_PID" ]; then
-                            wait "$LINT_PID"
-                        fi
+                        wait "$LINT_PID"
                         echo '✅ Lint + 单元测试通过'
                     '''
                 }
