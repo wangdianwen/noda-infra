@@ -281,24 +281,33 @@ pipeline {
                 // 两者失败语义独立且都必须绿，wait 逐一收码；pipeline_test 先失败
                 // 时 set -e 即刻终止本步（后台 lint 由 Jenkins 进程树回收，班次
                 // 已红无需等待）。cpu 10 核，两进程叠加墙钟 < 串行和。
-                sh '''
-                    source "$WORKSPACE/scripts/lib/log.sh"
-                    source "$WORKSPACE/scripts/pipeline-stages.sh"
-                    LINT_PID=""
-                    if [ "${LAYER}" != "static" ]; then
-                        pipeline_lint_go "$WORKSPACE/noda-apps" &
-                        LINT_PID=$!
-                    fi
-                    export PATH="$HOME/.nvm/versions/node/v24.12.0/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
-                    export LAYER_FILTER="${LAYER}"
-                    export PRODUCT_FILTER="${PRODUCT}"
-                    cd "$WORKSPACE/noda-apps"
-                    pipeline_test "$PWD"
-                    if [ -n "$LINT_PID" ]; then
-                        wait "$LINT_PID"
-                    fi
-                    echo '✅ Lint + 单元测试通过'
-                '''
+                // #742 后续（2026-12-19）：pipeline_test 内 images 清单门走
+                // remote_exec（SSH_KEY_FILE/R4S_HOST）——本 sh 块必须与上方
+                // preflight 块同款 withCredentials 包裹（凭据注入作用域仅限块内，
+                // 块间不共享；#2050 判例：无包裹时清单门报 SSH_KEY_FILE 未初始化
+                // 3 连空 fail-fast。旧回拉门无此依赖——fetch-images.sh 走用户
+                // ssh config 的 r4s 别名）
+                withCredentials([sshUserPrivateKey(credentialsId: 'r4s-ssh-key', keyFileVariable: 'SSH_KEY_FILE')]) {
+                    sh '''
+                        source "$WORKSPACE/scripts/lib/log.sh"
+                        source "$WORKSPACE/scripts/pipeline-stages.sh"
+                        LINT_PID=""
+                        if [ "${LAYER}" != "static" ]; then
+                            pipeline_lint_go "$WORKSPACE/noda-apps" &
+                            LINT_PID=$!
+                        fi
+                        export PATH="$HOME/.nvm/versions/node/v24.12.0/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
+                        export LAYER_FILTER="${LAYER}"
+                        export PRODUCT_FILTER="${PRODUCT}"
+                        export SSH_KEY_FILE
+                        cd "$WORKSPACE/noda-apps"
+                        pipeline_test "$PWD"
+                        if [ -n "$LINT_PID" ]; then
+                            wait "$LINT_PID"
+                        fi
+                        echo '✅ Lint + 单元测试通过'
+                    '''
+                }
             }
         }
 
