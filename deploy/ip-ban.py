@@ -229,6 +229,15 @@ managed_challenge）。取证背景：6h 源站 2418 独立 IP 国别分布 US 7
 （Googlebot+OCI Epochal 爬虫）/IE 332（Meta 预览家族）/NZ 192，印度 0；
 非 NZ 200 通过者（加拿大/以色列）为挑战解锁后的真人 PWA 会话——challenge
 生效。
+
+2026-12-20 紧急计数剔除官方爬虫段（OAI 渲染波误触发判例）：上线次日 05:53 NZ
+OAI-SearchBot 官方段渲染波（40.67.175.x + 20.169.77.x，单轮 6 出口撞 /__trip）
+≥ EMERGENCY_TRIP_BURST_N=5 误开 60 分钟全站挑战，NZ/AU/TW 真人陪吃挑战——这些
+段 apply_safety 本必 veto（提案封不进去），计数却按 veto 前口径（认证爬虫波
+=「被袭击」假信号）。修复：attack_trip_count 剔除 SAFETY 必 veto 网段
+（官方爬虫段/站主 IP/ALLOW_CIDRS），计数语义=「数会被真封的攻击出口」，豁免
+面与 apply_safety 共用 safety_veto 同源同步；爬虫按 IP 段剔除不按 UA（UA
+伪造零成本，段伪造不了）。真攻击防线不松动：段外出口波照样触发。
 """
 
 import ipaddress
@@ -1992,14 +2001,16 @@ GEO_ZONES = ("noda.co.nz",)   # shuotong.wang zone 无此规则，不受影响�
                               # HOTLINK_ZONES 模式：main 循环只对成员 zone 调用）
 
 # ---- 紧急全站挑战（2026-12-19 #46 业主拍板：集中攻击时 NZ/AU/TW 亦挑战）----
-# 触发双通道：① `ip-ban.py emergency [分钟]` 手动；② tripwire 单轮出口数
-# ≥ EMERGENCY_TRIP_BURST_N 自动开 EMERGENCY_TTL（decide_emergency）。条款并入
-# geo-challenge 规则（Free 版 5/5 配额满不能加新条；动作同为 managed_challenge），
-# 到期 apply_geo_rule 自动按 canonical 拉回并 TG。
+# 触发双通道：① `ip-ban.py emergency [分钟]` 手动；② tripwire 单轮攻击出口数
+# ≥ EMERGENCY_TRIP_BURST_N 自动开 EMERGENCY_TTL（decide_emergency；计数走
+# attack_trip_count——剔除 SAFETY 必 veto 的官方爬虫段/站主/ALLOW 段，2026-12-20
+# OAI 渲染波误触发判例）。条款并入 geo-challenge 规则（Free 版 5/5 配额满不能
+# 加新条；动作同为 managed_challenge），到期 apply_geo_rule 自动按 canonical
+# 拉回并 TG。
 # 豁免只保 IP 真值三类（cf.client.bot / Google ASN 15169+396982+官方段 /
 # Ahrefs 段 / 站主）——SEO 生命线不可去：Googlebot 不解 Managed Challenge，
 # 去掉=索引死；摘除的是国别豁免（NZ/AU/TW 亦挑战）与 DuckAssistBot UA 软豁免。
-EMERGENCY_TRIP_BURST_N = 5          # 单轮 tripwire 出口数阈值（住宅代理判例一波 13-16）
+EMERGENCY_TRIP_BURST_N = 5          # 单轮攻击出口数阈值（住宅代理判例一波 13-16）
 EMERGENCY_TTL = 60 * 60             # 紧急期 1 小时（业主口径），到期自动解除
 EMERGENCY_GEO_DESC = (GEO_MARKER + " EMERGENCY all-challenge until %s "
                       "(NZ/AU/TW included; only verified-bots/Google/Ahrefs/owner exempt)")
@@ -2055,6 +2066,26 @@ def decide_emergency(state, trip_count, now):
                        % (trip_count, EMERGENCY_TRIP_BURST_N, EMERGENCY_TTL // 60,
                           time.strftime("%F %T %Z", time.gmtime(until))))
     return None, None
+
+
+def attack_trip_count(events, allowed=None):
+    """紧急全站挑战的攻击出口计数（纯函数，单测直接打）：单轮 /__trip 命中
+    出口（UA 自报豁免+去重由 trip_bans 内建）剔除 SAFETY 闸必 veto 的网段
+    （官方爬虫段/站主 IP/ALLOW_CIDRS）。
+
+    2026-12-20 判例：OAI-SearchBot 官方段渲染波（40.67.175.x + 20.169.77.x，
+    单轮 6 出口撞 /__trip）≥ 阈值误开 60 分钟全站挑战——这些段 apply_safety
+    本必 veto（提案封不进去），计数却按 veto 前口径，认证爬虫波=真人陪吃
+    挑战一小时。按 IP 段剔除不按 UA（UA 伪造零成本，段伪造不了）。语义=
+    「数会被真封的攻击出口」，豁免面与 apply_safety 共用 safety_veto，
+    改动其一必须同步另一。"""
+    if allowed is None:
+        allowed = allow_nets()
+    out = trip_bans(events)
+    for cidr in list(out):
+        if safety_veto(cidr, allowed)[0]:
+            del out[cidr]
+    return len(out)
 
 
 def apply_geo_rule(rules, mode, zone, clause=GEO_CLAUSE, desc=GEO_DESC):
@@ -2549,27 +2580,39 @@ def save_state(s):
     os.replace(tmp, STATE_FILE)
 
 
+def safety_veto(cidr, allowed):
+    """SAFETY veto 判定（纯函数，单测直接打）：返回 (reason, hit_net)，
+    reason=None 表示放行；'owner' = 网段含站主 IP，其余为白名单组名
+    （官方爬虫段/ALLOW_CIDRS 交集，hit_net=具体命中段）。apply_safety 与
+    attack_trip_count 共用同一豁免面——改动其一必须同步另一
+    （2026-12-20 OAI 渲染波误开紧急判例的教训：计数口径与封禁口径分叉）。"""
+    net = ipaddress.ip_network(cidr)
+    if any(ipaddress.ip_address(o) in net for o in OWNER_IPS):
+        return ("owner", None)
+    for name, nets in (("googlebot", GOOGLE_NETS), ("bingbot", BING_NETS),
+                       ("openai", OAI_NETS), ("ahrefs", AHREFS_NETS),
+                       ("duckduckgo", DDG_NETS),
+                       ("google-legacy /19", EXTRA_CRAWLER_NETS),
+                       ("allow", allowed)):
+        hit = next((n for n in nets if net.overlaps(n)), None)
+        if hit:
+            return (name, hit)
+    return (None, None)
+
+
 def apply_safety(proposals):
     """白名单防误伤闸：提案网段含站主 IP、或与官方爬虫段/ALLOW_CIDRS 有交集 →
     拒绝提案并记日志。2026-10-23 补齐：原实现只查了站主 IP（注释却声称防
     Google 段），66.249.73.0/24 由此被误封——这是防再犯的关键闸。"""
     allowed = allow_nets()
     for cidr in list(proposals):
-        net = ipaddress.ip_network(cidr)
-        if any(ipaddress.ip_address(o) in net for o in OWNER_IPS):
+        reason, hit = safety_veto(cidr, allowed)
+        if reason == "owner":
             log("SAFETY: %s contains owner IP, skip" % cidr)
             del proposals[cidr]
-            continue
-        for name, nets in (("googlebot", GOOGLE_NETS), ("bingbot", BING_NETS),
-                           ("openai", OAI_NETS), ("ahrefs", AHREFS_NETS),
-                           ("duckduckgo", DDG_NETS),
-                           ("google-legacy /19", EXTRA_CRAWLER_NETS),
-                           ("allow", allowed)):
-            hit = next((n for n in nets if net.overlaps(n)), None)
-            if hit:
-                log("SAFETY: %s overlaps %s %s, skip" % (cidr, name, hit))
-                del proposals[cidr]
-                break
+        elif reason:
+            log("SAFETY: %s overlaps %s %s, skip" % (cidr, reason, hit))
+            del proposals[cidr]
     return proposals
 
 
@@ -2931,12 +2974,13 @@ def main():
     # （ip/ua/referer/时间——源站日志只留 8 小时，state 是唯一长期取证面）。
     apply_trip_proposals(events, bans, proposals, permanent=permanent)
 
-    # ---- 紧急全站挑战（#46）：集中指纹攻击自动触发；条款在下方 CF 同步生效，
-    # 到期解除在通知段（geo 已拉回 canonical 后发 TG）----
+    # ---- 紧急全站挑战（#46）：集中指纹攻击自动触发（计数剔除 SAFETY 必 veto
+    # 的官方爬虫段/站主/ALLOW 段——2026-12-20 OAI 渲染波误触发判例）；条款在
+    # 下方 CF 同步生效，到期解除在通知段（geo 已拉回 canonical 后发 TG）----
     em_until = int(state.get("emergency_until") or 0)
     em_engage_msg = None
     if em_until <= now:
-        _, em_engage_msg = decide_emergency(state, len(trip_bans(events)), now)
+        _, em_engage_msg = decide_emergency(state, attack_trip_count(events), now)
         em_until = int(state.get("emergency_until") or 0)
     state["trip_samples"] = record_trip_samples(
         state.get("trip_samples") or [], events, now)

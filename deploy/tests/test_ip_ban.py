@@ -2100,3 +2100,57 @@ def test_decide_emergency_burst_threshold_and_one_shot(ip_ban):
     st3 = {"emergency_until": 1000000 + 3000}
     until3, msg3 = ip_ban.decide_emergency(st3, 9, 1000000)
     assert until3 is None and msg3 is None
+
+
+# ---- 2026-12-20 紧急计数剔除官方爬虫段（OAI 渲染波误触发判例）----
+# 判例：2026-12-20 05:53 NZ OAI-SearchBot 官方段渲染波（20.169.77.x +
+# 40.67.175.x，单轮 6 出口撞 /__trip）≥ EMERGENCY_TRIP_BURST_N=5，误开 60
+# 分钟全站挑战（NZ/AU/TW 真人陪吃 managed_challenge）——这些段 apply_safety
+# 本必 veto（提案封不进去），紧急计数却按 veto 前口径。修复：计数口径与
+# SAFETY 同面（官方爬虫段/站主 IP/ALLOW_CIDRS 剔除），语义=「数会被真封的
+# 攻击出口」。按 IP 段剔除不按 UA（UA 伪造零成本，段伪造不了）。
+
+def test_emergency_count_excludes_openai_wave(ip_ban):
+    """OAI 官方段 6 出口/轮（2026-12-20 实况复刻）→ 计数 0，紧急不触发"""
+    ips = ["40.67.175.9", "40.67.175.23", "40.67.175.116",
+           "20.169.77.9", "20.169.77.10", "20.169.77.64"]
+    events = [(ip, "/__trip", OAI_UA, "403") for ip in ips]
+    assert ip_ban.trip_bans(events)                        # 提案照常生成（封禁面不变）
+    cnt = ip_ban.attack_trip_count(events, allowed=[])
+    assert cnt == 0
+    st = {}
+    assert ip_ban.decide_emergency(st, cnt, 1000000) == (None, None)
+    assert not st.get("emergency_until")
+
+
+def test_emergency_count_mixed_wave_counts_attack_only(ip_ban):
+    """混合波：2 OAI 段出口 + 4 段外出口 → 计数 4（爬虫不凑数）；
+    补第 5 个段外出口达阈值 → 紧急照常触发（真攻击防线不松动）"""
+    oai = ["40.67.175.36", "20.169.77.14"]
+    atk = ["203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4"]
+    events = [(ip, "/__trip",
+               OAI_UA if ip in oai else "Mozilla/5.0 Chrome/156.0", "403")
+              for ip in oai + atk]
+    assert ip_ban.attack_trip_count(events, allowed=[]) == 4
+    st = {}
+    assert ip_ban.decide_emergency(
+        st, ip_ban.attack_trip_count(events, allowed=[]), 1000000) == (None, None)
+    atk.append("203.0.113.5")
+    events = [(ip, "/__trip",
+               OAI_UA if ip in oai else "Mozilla/5.0 Chrome/156.0", "403")
+              for ip in oai + atk]
+    st2 = {}
+    until, msg = ip_ban.decide_emergency(
+        st2, ip_ban.attack_trip_count(events, allowed=[]), 1000000)
+    assert until == 1000000 + ip_ban.EMERGENCY_TTL and msg
+    assert st2["emergency_until"] == until
+
+
+def test_emergency_count_excludes_owner_and_allow(ip_ban):
+    """站主 IP 与 ALLOW_CIDRS 相交出口不计数——SAFETY veto 同一豁免面"""
+    events = [(ip, "/__trip", "Mozilla/5.0 Chrome/156.0", "403")
+              for ip in (sorted(ip_ban.OWNER_IPS)[0], "198.51.100.9",
+                         "203.0.113.77")]
+    assert ip_ban.attack_trip_count(events, allowed=[]) == 2
+    assert ip_ban.attack_trip_count(
+        events, allowed=ip_ban.parse_cidrs("198.51.100.0/24")) == 1
