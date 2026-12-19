@@ -70,11 +70,13 @@ if [ ! -s "$T.cur" ]; then
   exit 1
 fi
 
-# 状态差集 = 待同步
+# 状态差集 = 待同步；0 字节占位（.gitkeep 等）排除——百度 PCS 不支持 0 字节
+# 上传，会永久挂「失败 1」空转（2026-12-20 判例：hero/season/.gitkeep 占位
+# 文件致首轮后永远差 1 个失败；占位文件无冷备价值，宁少勿僵）
 if [ -s "$STATE" ]; then
-  awk 'NR==FNR{s[$0]=1;next} !($0 in s)' "$STATE" "$T.cur" > "$T.diff"
+  awk 'NR==FNR{s[$0]=1;next} !($0 in s) && $2+0>0' "$STATE" "$T.cur" > "$T.diff"
 else
-  cp "$T.cur" "$T.diff"
+  awk '$2+0>0' "$T.cur" > "$T.diff"
 fi
 N=$(wc -l < "$T.diff")
 echo "$(date +%F" "%T) 待同步: $N" >> "$LOG"
