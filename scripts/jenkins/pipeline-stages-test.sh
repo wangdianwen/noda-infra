@@ -46,6 +46,34 @@ ts_ago_min()
         || date -u -d "${mins} minutes ago" '+%Y-%m-%d %H:%M:%S %z' 2>/dev/null
 }
 
+# fake rsync stub（noda-infra#50）：绿目录差量并行传输用例专用。记录调用参数与
+# files-from 清单内容（供分片并集/互斥断言），支持按清单名选择性失败。
+mkdir -p "${STUB_DIR}"
+RSYNC_LOG="$TMP/rsync-actions.log"          # rsync 调用记录（按序）
+RSYNC_SHARD_UNION="$TMP/rsync-shard-union.txt"  # 全部分片清单内容并集
+cat > "${STUB_DIR}/rsync" <<'EOF'
+#!/bin/bash
+# fake rsync: 只记录，不碰真 rsync。关注三点：files-from 清单、--whole-file、调用末参（dst）
+ff=""
+for a in "$@"; do
+    case "$a" in --files-from=*) ff="${a#--files-from=}" ;; esac
+done
+last=""
+for last in "$@"; do :; done
+whole=no; case "$*" in *--whole-file*) whole=yes;; esac
+sshx=no; case "$*" in *" -e "*) sshx=yes;; esac
+echo "rsync ff=$ff whole=$whole ssh=$sshx dst=$last" >> "${RSYNC_LOG:-/dev/null}"
+if [ -n "$ff" ]; then
+    cat "$ff" >> "${RSYNC_SHARD_UNION:-/dev/null}" 2>/dev/null
+    if [ -n "${TEST_RSYNC_FAIL_IF:-}" ] && grep -q "${TEST_RSYNC_FAIL_IF}" <<< "$ff"; then
+        echo "fake: rsync 分片失败 ($ff)" >&2
+        exit 1
+    fi
+fi
+exit 0
+EOF
+chmod +x "${STUB_DIR}/rsync"
+
 # fake docker stub——被测函数运行时的 PATH 首位
 mkdir -p "${STUB_DIR}"
 cat > "${STUB_DIR}/docker" <<EOF
@@ -112,6 +140,9 @@ reset_case()
     : > "${CONTAINERS_FIXTURE}"
     : > "${INSPECT_OK}"
     : > "${STDERR_LOG}"
+    : > "${RSYNC_LOG}"
+    : > "${RSYNC_SHARD_UNION}"
+    unset TEST_RSYNC_FAIL_IF STATIC_RSYNC_PARALLEL 2>/dev/null || true
 }
 
 # add_container NAME AGE_MIN - 追加一个已存在停泊容器到 ps 视图
@@ -620,6 +651,133 @@ exit $?
 '
 expect_rc "S4 本班即最新（更旧班 live）→ rc=0 继续交付" "$?" 0
 rm -f /tmp/noda-superseded-903301.flag
+
+# ===========================================
+# noda-infra#50：绿目录差量并行传输（rsync 分片）
+# ===========================================
+# 基线：单进程 rsync --files-from 逐文件 ~18 对象/秒（#2037：13,121 对象 725s），
+# Deploy 段超 300s 门。修复：changed 清单按 _RSHARD_MIN=250 下限分片 +
+# STATIC_RSYNC_PARALLEL（默认 8）进程并发同推同一 green 目录（文件集互斥），
+# --whole-file 跳过 delta 基线读；分片失败不阻断（对齐 || true 语义，对账门收敛）；
+# STATIC_RSYNC_PARALLEL=1 回退历史单进程路径（回滚锚）。
+# 蓝绿语义红线：rsync 默认 temp+rename 断开硬链接——并行路径禁 --inplace。
+# -------------------------------------------
+
+echo "=== noda-infra#50 绿目录差量并行传输 ==="
+
+# mk_changed N - 生成 N 行互不相同的清单（f0001.txt 形态）
+mk_changed()
+{
+    local n="$1" out="$2" i fmt
+    fmt="%0${#n}d"
+    : > "$out"
+    for ((i = 1; i <= n; i++)); do
+        printf "f$(printf "$fmt" "$i").txt\n" >> "$out"
+    done
+}
+
+echo "[Needle] 并行传输静态守卫"
+need "_rsync_changed_parallel 函数已定义" "grep -q '^_rsync_changed_parallel()' $PS"
+need "prod fs 差量路径已接线（_work/changed → 并行助手）" "grep -q '_rsync_changed_parallel \"\$_work/changed\"' $PS"
+need "stg fs 差量路径已接线（_swork/changed → 并行助手）" "grep -q '_rsync_changed_parallel \"\$_swork/changed\"' $PS"
+need "并发旋钮 STATIC_RSYNC_PARALLEL 存在（默认 8）" "grep -q '_RSYNC_PARALLEL_DEFAULT=8' $PS"
+need "并行路径带 --whole-file（跳过 delta 基线读）" "grep -q -- '--files-from=\"\$_sh\" --whole-file' $PS"
+need "蓝绿隔离红线：并行助手无 --inplace（temp+rename 断硬链接）" "! sed -n '/^_rsync_changed_parallel()/,/^}/p' $PS | grep -q -- '--inplace'"
+need "回滚锚：=1 单进程回退分支保留" "grep -q '绿目录差量传输（单进程）' $PS"
+
+# mk_sh_case_env - 造一个被测函数可直接调用的临时环境
+# 输出: CHANGED 文件路径（$1 行）
+mk_sh_case_env()
+{
+    local n="$1"
+    mk_changed "$n" "$TMP/p-changed.txt"
+}
+
+echo "[Case P1] 600 对象默认并发 → 多分片、并集=原清单、两两互斥、rc=0"
+reset_case
+mk_sh_case_env 600
+run_case '
+    export RSYNC_LOG='"${RSYNC_LOG}"' RSYNC_SHARD_UNION='"${RSYNC_SHARD_UNION}"'
+    export PATH='"${STUB_DIR}"':$PATH
+    _rsync_changed_parallel "'"${TMP}"'/p-changed.txt" /src /dst ""
+    echo "rc=$?"
+' > "${TMP}/out.txt"
+expect_rc "并行分片全成功" "$(tail -1 "${TMP}/out.txt" | awk -F= '{print $2}')" 0
+P1_N="$(grep -c '^rsync ' "${RSYNC_LOG}")"
+if [ "${P1_N}" -ge 2 ] && [ "${P1_N}" -le 8 ]; then
+    pass "分片数合理（2..8，实际 ${P1_N}）"
+else
+    fail "分片数合理（2..8，实际 ${P1_N}）"
+fi
+expect_eq "分片并集 == 原清单（无丢行）" "$(sort "${TMP}/p-changed.txt")" "$(sort "${RSYNC_SHARD_UNION}")"
+expect_eq "分片两两互斥（无重复行）" "" "$(sort "${RSYNC_SHARD_UNION}" | uniq -d)"
+expect_eq "并行分片带 --whole-file（全部调用）" "yes" "$(awk '{print $3}' "${RSYNC_LOG}" | sed 's/^whole=//' | sort -u | tr -d '\n')"
+expect_eq "并行分片同推同一目标目录（单 dst）" "$(awk '{print $NF}' "${RSYNC_LOG}" | sort -u | wc -l | tr -d ' ')" "1"
+
+echo "[Case P2] STATIC_RSYNC_PARALLEL=1 → 单进程回退（legacy 语义：无 --whole-file）"
+reset_case
+mk_sh_case_env 600
+run_case '
+    export RSYNC_LOG='"${RSYNC_LOG}"' RSYNC_SHARD_UNION='"${RSYNC_SHARD_UNION}"'
+    export STATIC_RSYNC_PARALLEL=1
+    export PATH='"${STUB_DIR}"':$PATH
+    _rsync_changed_parallel "'"${TMP}"'/p-changed.txt" /src /dst ""
+    echo "rc=$?"
+' > "${TMP}/out.txt"
+expect_rc "单进程回退 rc=0" "$(tail -1 "${TMP}/out.txt" | awk -F= '{print $2}')" 0
+expect_eq "恰好 1 次 rsync 调用" "1" "$(grep -c '^rsync ' "${RSYNC_LOG}")"
+expect_eq "files-from 直指原清单（非分片）" "${TMP}/p-changed.txt" "$(sed -n 's/^rsync ff=\([^ ]*\).*/\1/p' "${RSYNC_LOG}")"
+expect_eq "legacy 路径不带 --whole-file" "no" "$(awk '{print $3}' "${RSYNC_LOG}" | sed 's/^whole=//')"
+expect_eq "回退路径并集 == 原清单" "$(sort "${TMP}/p-changed.txt")" "$(sort "${RSYNC_SHARD_UNION}")"
+
+echo "[Case P3] 200 对象（≤250 下限）→ 收敛单进程（不空起多进程）"
+reset_case
+mk_sh_case_env 200
+run_case '
+    export RSYNC_LOG='"${RSYNC_LOG}"' RSYNC_SHARD_UNION='"${RSYNC_SHARD_UNION}"'
+    export PATH='"${STUB_DIR}"':$PATH
+    _rsync_changed_parallel "'"${TMP}"'/p-changed.txt" /src /dst ""
+    echo "rc=$?"
+' > "${TMP}/out.txt"
+expect_rc "小清单 rc=0" "$(tail -1 "${TMP}/out.txt" | awk -F= '{print $2}')" 0
+expect_eq "小清单恰好 1 次调用" "1" "$(grep -c '^rsync ' "${RSYNC_LOG}")"
+
+echo "[Case P4] 分片失败不阻断（|| true 语义，对账门收敛）"
+reset_case
+mk_sh_case_env 600
+run_case '
+    export RSYNC_LOG='"${RSYNC_LOG}"' RSYNC_SHARD_UNION='"${RSYNC_SHARD_UNION}"'
+    export TEST_RSYNC_FAIL_IF=shard.ab
+    export PATH='"${STUB_DIR}"':$PATH
+    _rsync_changed_parallel "'"${TMP}"'/p-changed.txt" /src /dst ""
+    echo "rc=$?"
+' > "${TMP}/out.txt" 2>>"${STDERR_LOG}"
+expect_rc "单分片失败整体仍 rc=0（历史 || true 语义）" "$(tail -1 "${TMP}/out.txt" | awk -F= '{print $2}')" 0
+# log_warn 走 stdout（log.sh 口径）——失败留痕在 out.txt 断言
+if grep -qE "并行分片.*失败" "${TMP}/out.txt"; then
+    pass "失败分片留痕（分片失败告警）"
+else
+    fail "失败分片留痕（分片失败告警）" "out=[$(cat "${TMP}/out.txt")]"
+fi
+P4_N="$(grep -c '^rsync ' "${RSYNC_LOG}")"
+if [ "${P4_N}" -ge 2 ]; then
+    pass "失败前后各分片均已尝试（${P4_N} 次调用）"
+else
+    fail "失败前后各分片均已尝试（${P4_N} 次调用）"
+fi
+
+echo "[Case P5] prod fs 口径：ssh 命令串透传（-e 参数出现在全部调用中）"
+reset_case
+mk_sh_case_env 600
+run_case '
+    export RSYNC_LOG='"${RSYNC_LOG}"' RSYNC_SHARD_UNION='"${RSYNC_SHARD_UNION}"'
+    export PATH='"${STUB_DIR}"':$PATH
+    _rsync_changed_parallel "'"${TMP}"'/p-changed.txt" /src /dst "ssh -i /tmp/k"
+    echo "rc=$?"
+' > "${TMP}/out.txt"
+expect_rc "带 ssh 口径 rc=0" "$(tail -1 "${TMP}/out.txt" | awk -F= '{print $2}')" 0
+P5_N="$(grep -c '^rsync ' "${RSYNC_LOG}")"
+expect_eq "ssh 命令串透传至全部 ${P5_N} 次调用" "${P5_N}" "$(grep -c 'ssh=yes' "${RSYNC_LOG}")"
 
 echo "=== 结果: ${PASS} passed, ${FAIL} failed ==="
 if [ "${FAIL}" -gt 0 ]; then

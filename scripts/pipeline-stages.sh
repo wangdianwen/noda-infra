@@ -3628,6 +3628,62 @@ _static_images_filter_list()
     mv "$2.noimg" "$2" 2>/dev/null || true
 }
 
+# _rsync_changed_parallel - 绿目录差量并行传输（noda-infra#50，2026-12-20）。
+# 历史单进程 rsync --files-from 逐文件推送实测 ~18 对象/秒（#2037：13,121 对象
+# 725s；#2052：1,846 对象 66s）——瓶颈是每文件串行往返（SSH RTT + delta 基线读 +
+# 目标 eMMC 逐文件创建），非带宽。这里把 changed 清单切成 N 份互斥分片，N 个
+# rsync 并发同推同一 green 目录：
+#   - 文件集互斥（清单 diff 语义保证）→ 目标目录相同也无写冲突；
+#   - rsync 默认 temp+rename 断开硬链接（蓝绿隔离红线不变，禁 --inplace）；
+#   - --whole-file 跳过 delta 基线读：清单差量文件本就是内容哈希有差，整文件
+#     直传更省每文件两次往返；内容正确性由下方文件数对账 + 下一班清单 diff 兜底；
+#   - 分片失败不阻断（对齐历史 || true 语义）：对账不平自会走全量 rsync 收敛。
+# STATIC_RSYNC_PARALLEL=1 回退历史单进程路径（回滚锚，一字不差）；<1 视同默认。
+# 单分片下限 _RSHARD_MIN 对象：小差量（日常 1-2k）自动收敛为 1-8 个进程，
+# 不为几十个文件空起 8 进程。
+# 参数: $1=changed清单 $2=源目录 $3=目标目录（可含 host:） $4=ssh命令串（本机传空串）
+_RSYNC_PARALLEL_DEFAULT=8
+_RSHARD_MIN=250
+_rsync_changed_parallel()
+{
+    local changed="$1" src="$2" dst="$3" ssh_cmd="$4"
+    local parallel="${STATIC_RSYNC_PARALLEL:-$_RSYNC_PARALLEL_DEFAULT}"
+    case "$parallel" in ''|*[!0-9]*) parallel=$_RSYNC_PARALLEL_DEFAULT ;; esac
+    local n
+    n=$(wc -l < "$changed" | tr -d ' ')
+    if [ "$parallel" -le 1 ] || [ "$n" -le "$_RSHARD_MIN" ]; then
+        log_info "绿目录差量传输（单进程）：${n} 对象"
+        rsync -a --files-from="$changed" ${ssh_cmd:+-e "$ssh_cmd"} "$src/" "$dst/" || true
+        return 0
+    fi
+    local shards=$(( (n + _RSHARD_MIN - 1) / _RSHARD_MIN ))
+    [ "$shards" -gt "$parallel" ] && shards=$parallel
+    local shard_size=$(( (n + shards - 1) / shards ))
+    local work
+    work=$(mktemp -d /tmp/noda-rsync-shards.XXXXXX)
+    split -l "$shard_size" "$changed" "$work/shard."
+    local _pid_map="" _sh _i=0
+    for _sh in "$work"/shard.*; do
+        [ -f "$_sh" ] || continue
+        _i=$((_i + 1))
+        log_info "绿目录差量并行传输（#50）：分片 ${_i}/${shards}（$(wc -l < "$_sh" | tr -d ' ') 对象）"
+        rsync -a --files-from="$_sh" --whole-file ${ssh_cmd:+-e "$ssh_cmd"} \
+            "$src/" "$dst/" > "$work/log.$_i" 2>&1 &
+        _pid_map="$_pid_map $!=${_i}"
+    done
+    local _pair _pid _idx _rc_fail=0
+    for _pair in $_pid_map; do
+        _pid="${_pair%%=*}"
+        _idx="${_pair##*=}"
+        if ! wait "$_pid"; then
+            _rc_fail=$((_rc_fail + 1))
+            log_warn "并行分片 ${_idx}/${shards} 失败（不阻断，对账门收敛）：$(tail -c 200 "$work/log.$_idx" 2>/dev/null | tr '\n' ' ')"
+        fi
+    done
+    rm -rf "$work"
+    return 0
+}
+
 # _publish_static_to_prod_fs - prod fs 后端发布（#8：rsync 推送 + mv 蓝绿切换 +
 # cp -al 快照）。无中继/无 S3 凭据/无 mc 对账/无 vacuum 交互。绿目录全量 rsync
 # （--delete 收敛上次残留）→ 文件数对账（3 次收敛重试，不平绝不切换，对齐 s3
@@ -3705,8 +3761,9 @@ _publish_static_to_prod_fs()
                 done
             fi
             if [ "$_n_ch" -gt 0 ]; then
-                rsync -a --files-from="$_work/changed" -e "$rsync_ssh" \
-                    "$out_dir/" "$R4S_HOST:$_green_dir/" || true
+                # #50 并行分片传输（STATIC_RSYNC_PARALLEL=1 回退历史单进程）
+                _rsync_changed_parallel "$_work/changed" "$out_dir" \
+                    "$R4S_HOST:$_green_dir/" "$rsync_ssh"
             fi
             # 元文件不走 diff 清单（manifest 生成时自排除）——显式推送新清单/
             # 指纹，否则下一班 diff 对陈旧面产生幻影重传、版本断言读到旧 sha
@@ -3858,7 +3915,9 @@ _publish_static_to_stg_fs()
                 done
             fi
             if [ "$_s_ch" -gt 0 ]; then
-                rsync -a --files-from="$_swork/changed" "$out_dir/" "$root/$product-green/" || true
+                # #50 并行分片传输（本机 rsync 无 ssh；同 prod fs 口径）
+                _rsync_changed_parallel "$_swork/changed" "$out_dir" \
+                    "$root/$product-green/" ""
             fi
             cp "$out_dir/.noda-manifest" "$out_dir/.noda-artifact-hash" "$root/$product-green/"
             rm -rf "$_swork"
