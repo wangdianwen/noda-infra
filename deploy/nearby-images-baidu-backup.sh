@@ -84,14 +84,15 @@ if [ "$N" = 0 ]; then
   exit 0
 fi
 
-# 预建远端目录（upload 不自动建目录；8 路并行，同 immich 管线）
+# 预建远端目录（upload 不自动建目录）。⚠️ 串行：BaiduPCS-Go 8 路并行冷启动有
+# 竞态——首跑实测 17 个目录只建成 16，attractions 撞丢导致该族 300 文件全部
+# 上传 -9 文件不存在（2026-12-19 判例，noda-infra#49）。mkdir 非递归：根目录
+# 先建（已存在报 31061 容忍）。新建树冷启时目录数少，串行秒级完成。
+"$BIN" mkdir "$RTREE" >/dev/null 2>&1 || true
 awk -F'|' '{print $1}' "$T.diff" | while IFS= read -r rel; do dirname "/$rel"; done | LC_ALL=C sort -u > "$T.dirs"
-n=0
 while IFS= read -r d; do
-  "$BIN" mkdir "$RTREE$d" >/dev/null 2>&1 &
-  n=$((n+1)); [ $((n % 8)) = 0 ] && wait
+  "$BIN" mkdir "$RTREE$d" >/dev/null 2>&1 || true
 done < "$T.dirs"
-wait
 rm -f "$T.dirs"
 sleep 5
 
