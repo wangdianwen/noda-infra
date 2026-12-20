@@ -140,6 +140,11 @@ TG_ENV_CANDIDATES = [  # headroom-liveness/container-update-check 同源
 ]
 
 POLITE_MIN_INTERVAL = 2.0  # 出网限速 ≥2s/请求（会话纪律）
+
+# TG 告警重试（2026-12-21 08:05 launchd 班实证：单发可被瞬时 Errno 54
+# Connection reset 吞掉——告警是「#720 未闭环」的可见信号，送达优先）
+TG_ALERT_ATTEMPTS = 3
+TG_ALERT_BACKOFF_S = 2.0  # 线性退避：2s、4s
 NAV_TIMEOUT_MS = 45_000
 LOGIN_TIMEOUT_MS = 60_000
 TOTP_WINDOW_MARGIN = 5  # TOTP 剩余 <5s 换下一窗口码（2026-12-18 会话做法）
@@ -200,6 +205,12 @@ GYG_SESSION_URL_RE = (
 #   Income/Bookings 瓦仍零渲染（无 svg text/无表行），payout 瓦 tech. issue
 #   原文未变。证据快照 scripts/tests/fixtures/gyg-reprobe-20261220.json。
 #   瓦片无渲染即无选择器可钉——本面=平台侧时间门，恢复后按上面流程续钉
+# - 复验 2026-12-21 08:09 NZDT（launchd 班次日实弹探针，第 5+ 次）：事故
+#   持续。headed 真 Chrome persistent profile 会话复用零登录直进门户，
+#   月过滤 chip「Report Date is in the last 1 complete month」照常渲染，
+#   393 仍只有 payout（tech. issue 原文未变）/payment info/Breakdown（空）/
+#   Need help 四瓦，Income/Bookings 瓦不在 DOM。证据截图 evidence/
+#   20261220T190938Z-probe-gyg.png
 GYG_ANALYTICS_URL = ""  # 例：https://partner-analyzer.getyourguide.com/some/dashboard/path
 GYG_TILE_SELECTOR = ""  # 瓦片容器（例：[data-testid="tile"]）
 GYG_TILE_TITLE_SELECTOR = ""  # 瓦片内标题元素
@@ -231,6 +242,17 @@ VIATOR_LANDED_URL_RE = r"partners\.viator\.com/(?!login)"
 #   重试（150s 耐心自解窗）仍拦——本泳道留痕收工（平台侧时间门；反复
 #   自动化重试只会加重 DataDome 评分，恢复靠时间+人工首登窗口）。
 #   证据快照 scripts/tests/fixtures/viator-datadome-20261220.json
+# - 转机 2026-12-21 08:10-08:13 NZDT（headed 真 Chrome persistent profile
+#   三连探针，当日预算 3/3 用满）：DataDome 已放行——会话复用零挑战直进
+#   /dashboard 与 /reports/performance-trends，无 captcha-delivery 痕迹。
+#   月报源落点已现形但交互未钉：performance-trends 副题明示「Select date
+#   ranges based on the time of booking」（KPI 对比项=previous period，
+#   非 30 天硬窗），页内 Export to CSV (Raw Data) 出口在位，Finance 独立
+#   路由 /finance 也在导航 dump——下一批探针（1-2 次）钉日期范围控件+
+#   瓦片/CSV 选择器，再置 VIATOR_WINDOW_VERIFIED。当前窗 KPI 全零
+#   （Visitors 2/Bookings 0/Commission $0.00）=账号起步期实态，2026-11
+#   月值仍须读月窗实据不推零。证据截图 evidence/20261220T191014Z、
+#   20261220T191313Z-probe-viator.png
 VIATOR_DASHBOARD_URL = ""  # 例：https://partners.viator.com/dashboard（探针核对）
 VIATOR_TILE_SELECTOR = ""
 VIATOR_TILE_TITLE_SELECTOR = ""
@@ -446,26 +468,34 @@ def load_tg_env() -> tuple[str, str] | None:
 
 def tg_alert(text: str) -> None:
     """失败告警（Telegram 既有通道）；通道未配置只记日志不阻断（exit 码
-    仍非 0——告警通道缺失本身也该被看见）。"""
+    仍非 0——告警通道缺失本身也该被看见）。网络抖动按 TG_ALERT_ATTEMPTS
+    重试（线性退避），全败才放弃并留 WARN。"""
     tg = load_tg_env()
     if tg is None:
         log("WARN tg.env 未找到（告警未发出；exit 仍非 0）")
         return
     token, chat_id = tg
     POLITE.wait()
-    try:
-        req = urllib.request.Request(
-            f"https://api.telegram.org/bot{token}/sendMessage",
-            data=urllib.parse.urlencode({
-                "chat_id": chat_id,
-                "text": text[:3800],
-            }).encode(),
-        )
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            resp.read()
-        log("TG 告警已送达")
-    except OSError as exc:
-        log(f"WARN TG 告警发送失败: {exc}")
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/sendMessage",
+        data=urllib.parse.urlencode({
+            "chat_id": chat_id,
+            "text": text[:3800],
+        }).encode(),
+    )
+    last_exc: Exception | None = None
+    for attempt in range(1, TG_ALERT_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                resp.read()
+            log("TG 告警已送达"
+                + (f"（第 {attempt} 次尝试成功）" if attempt > 1 else ""))
+            return
+        except OSError as exc:
+            last_exc = exc
+            if attempt < TG_ALERT_ATTEMPTS:
+                time.sleep(TG_ALERT_BACKOFF_S * attempt)
+    log(f"WARN TG 告警发送失败（{TG_ALERT_ATTEMPTS} 次尝试）: {last_exc}")
 
 
 # ------------------------------------------------------------ Playwright ----
@@ -874,6 +904,16 @@ def viator_portal(context, page, creds: GyxCredentials | None,
 # ------------------------------------------------------------- probe 模式 ----
 
 
+def safe_inner_text(el) -> str:
+    """inner_text 但 SVG/非 HTMLElement 节点抛 "Node is not an HTMLElement"
+    时返回空串（2026-12-21 Viator performance-trends 探针实证：[class*=filter]
+    会命中 SVG 节点把整个 dump 炸掉）。"""
+    try:
+        return el.inner_text() or ""
+    except Exception:  # noqa: BLE001 — 单元素炸不出整轮探针
+        return ""
+
+
 def probe_dump(page, url: str, portal: str, frame_goto: str = "") -> None:
     """dump 候选瓦片/筛选元素（tag#id.class + 文本摘要）供钉死选择器。
     仅操作者本地自查用（含业务数字，不进 TG/库）。
@@ -900,7 +940,7 @@ def probe_dump(page, url: str, portal: str, frame_goto: str = "") -> None:
     seen: set[str] = set()
     for hint in hints:
         for el in page.locator(hint).all()[:120]:
-            txt = " ".join((el.inner_text() or "").split())[:90]
+            txt = " ".join(safe_inner_text(el).split())[:90]
             if not txt or txt in seen:
                 continue
             seen.add(txt)
@@ -940,7 +980,7 @@ def probe_dump(page, url: str, portal: str, frame_goto: str = "") -> None:
                 except Exception:  # noqa: BLE001 — 跨域帧不可枚举
                     continue
                 for el in els:
-                    txt = " ".join((el.inner_text() or "").split())[:90]
+                    txt = " ".join(safe_inner_text(el).split())[:90]
                     if not txt or txt in fseen:
                         continue
                     fseen.add(txt)
