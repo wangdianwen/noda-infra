@@ -271,7 +271,7 @@ pipeline {
                         pipeline_preflight "$WORKSPACE/noda-apps"
                     '''
                 }
-                // Go 门禁第二层前置（#708 fail-fast）：golangci-lint v2.14.0 官方镜像
+                // Go 门禁第二层前置（#708 fail-fast）：golangci-lint v2.16.0 官方镜像
                 // （12 模块 pattern，与仓库 pnpm lint:go 完全同口径，经官方镜像 docker
                 // run 跑——构建机不装 golangci 二进制，版本钉死不漂移；module/build
                 // cache 挂持久卷，二次构建增量命中）+ api/smoke 守卫（W-01/02/04）。
@@ -305,7 +305,7 @@ pipeline {
                         # pattern 含 ./api/... 与 ./admin/api/...）
                         pipeline_lint_go "$WORKSPACE/noda-apps" &
                         LINT_PID=$!
-                        export PATH="$HOME/.nvm/versions/node/v24.12.0/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
+                        export PATH="$HOME/.nvm/versions/node/v26.15.1/bin:/usr/local/bin:/opt/homebrew/bin:$PATH"
                         export LAYER_FILTER="${LAYER}"
                         export PRODUCT_FILTER="${PRODUCT}"
                         export SSH_KEY_FILE

@@ -898,7 +898,7 @@ pipeline_test()
 
 # pipeline_lint_go - Go 门禁第二层（2026-10-05 T6 收尾批）：golangci-lint + 全仓守卫。
 # 与 Test stage（宿主 go build+test，产品模块切片）的两层边界：
-#   本层 = ① golangci-lint v2.14.0（12 模块 pattern，与仓库 pnpm lint:go 完全同口径，
+#   本层 = ① golangci-lint v2.16.0（12 模块 pattern，与仓库 pnpm lint:go 完全同口径，
 #          经官方镜像 docker run 跑——构建机不装 golangci 二进制，版本钉死不漂移；
 #          module/build cache 挂持久卷，二次构建增量命中）；
 #         ② api/smoke 守卫测试（W-01 JOIN≤3 / W-02 迁移前缀 / W-04 5xx 泄漏），
@@ -907,11 +907,12 @@ pipeline_test()
 pipeline_lint_go()
 {
     local apps_dir="$1"
-    local img="golangci/golangci-lint:v2.14.0"
-    log_info "golangci-lint v2.14.0（docker 官方镜像，12 模块 pattern）"
-    # v2.14.0 镜像 ENTRYPOINT=null、CMD=[golangci-lint]，且二进制从 /usr/local/bin
-    # 挪到 /usr/bin——"run ./..." 传参会整体替换 CMD 把 "run" 当可执行文件
-    # （#606 实证 exec: "run": not found），显式钉 entrypoint 兼容任意镜像配置。
+    local img="golangci/golangci-lint:v2.16.0"
+    log_info "golangci-lint v2.16.0（docker 官方镜像，12 模块 pattern）"
+    # golangci 官方镜像（v2.14.0 实证、v2.16.0 复验二进制仍在 /usr/bin）
+    # ENTRYPOINT=null、CMD=[golangci-lint]——"run ./..." 传参会整体替换 CMD 把
+    # "run" 当可执行文件（#606 实证 exec: "run": not found），显式钉 entrypoint
+    # 兼容任意镜像配置。
     docker run --rm \
         --entrypoint /usr/bin/golangci-lint \
         -v "$apps_dir":/app -w /app \
@@ -2774,10 +2775,11 @@ pipeline_build_static_artifacts()
     local web_dir="$apps_dir/$STATIC_WEB_DIR"
 
     # node/pnpm 就绪：Jenkins launchd 环境 PATH 不含 nvm——显式注入
-    # （noda-apps 同款 v24.12.0 优先，其次任意 nvm 版本；homebrew node 仅作兜底）
+    # （#743 B7 升 26.15.1 LTS：noda-apps 同款 v26.15.1 优先，其次任意 nvm 版本；
+    # homebrew node 仅作兜底）
     local nvm_bin
-    if [ -d "$HOME/.nvm/versions/node/v24.12.0/bin" ]; then
-        nvm_bin="$HOME/.nvm/versions/node/v24.12.0/bin"
+    if [ -d "$HOME/.nvm/versions/node/v26.15.1/bin" ]; then
+        nvm_bin="$HOME/.nvm/versions/node/v26.15.1/bin"
     else
         nvm_bin=$(ls -d "$HOME"/.nvm/versions/node/*/bin 2>/dev/null | sort | tail -1)
     fi
