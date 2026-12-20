@@ -1,0 +1,23 @@
+{
+  "portal": "viator",
+  "captured_at_utc": ["2026-12-19T23:12:25Z", "2026-12-19T23:27:00Z", "2026-12-19T23:28:45Z", "2026-12-19T23:52:52Z"],
+  "captured_at_nzdt": ["2026-12-20 12:12", "2026-12-20 12:27", "2026-12-20 12:28", "2026-12-20 12:52"],
+  "cooldown_before_final_round_minutes": 23,
+  "channel": "real Chrome headed persistent profile (~/.noda/affiliate-crawler-profile, --disable-blink-features=AutomationControlled)",
+  "target": "https://partners.viator.com/login",
+  "result": "BLOCKED DataDome interactive challenge",
+  "observations": [
+    "page.url stayed https://partners.viator.com/login; title 'viator.com'; body inner_text empty",
+    "challenge iframe: https://geo.captcha-delivery.com/captcha/?initialCid=... (DataDome)",
+    "input[name=email] count=0 after 25s wait (challenge did not self-resolve)",
+    "session check: valid-session bounce to /dashboard did NOT happen -> persistent profile Viator session expired/kicked",
+    "2026-12-20 12:12 NZDT: previous lane attempt via storage_state route also hit viator-login-blocked"
+  ],
+  "screenshots_evidence_dir": [
+    "20261219T231225Z-viator-login-blocked.png",
+    "20261219T232700Z-viator-login-blocked.png",
+    "20261219T232845Z-viator-diag.png"
+  ],
+  "conclusion": "Viator 月报入口本泳道未钉死（收工）：23 分钟冷却+150s 耐心自解窗后 DataDome 挑战仍立——平台侧时间门成立，反复重试只会加重评分。恢复路径=待 DataDome 评分衰减后人工/半自动首登窗口，或从门户内导航钉月报入口（Performance/Finance 下拉假说未验证）",
+  "screenshot": "see ~/.config/noda/affiliate-revenue/evidence/ (operator local, not committed)"
+}

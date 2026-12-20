@@ -195,6 +195,11 @@ GYG_SESSION_URL_RE = (
 #   --probe --frame-goto（探针已备 svg text+table dump）钉死瓦片选择器。
 #   备选线索：payout 瓦提示「see your monthly bill or refer to the booking
 #   report」、门户顶导航 Analytics 下拉（dump 未及展开）
+# - 复验 2026-12-20 12:29 NZDT（泳道17，第 4+ 次复验）：事故持续。过滤链
+#   再实证通过（chip「Report Date is in the last 1 complete month」=上月口径），
+#   Income/Bookings 瓦仍零渲染（无 svg text/无表行），payout 瓦 tech. issue
+#   原文未变。证据快照 scripts/tests/fixtures/gyg-reprobe-20261220.json。
+#   瓦片无渲染即无选择器可钉——本面=平台侧时间门，恢复后按上面流程续钉
 GYG_ANALYTICS_URL = ""  # 例：https://partner-analyzer.getyourguide.com/some/dashboard/path
 GYG_TILE_SELECTOR = ""  # 瓦片容器（例：[data-testid="tile"]）
 GYG_TILE_TITLE_SELECTOR = ""  # 瓦片内标题元素
@@ -219,6 +224,13 @@ VIATOR_LANDED_URL_RE = r"partners\.viator\.com/(?!login)"
 # - /dashboard/reports 直达路由 45s 渲染全空（0 控件 0 链接）——月度报表/
 #   Exports 真实入口待钉（疑需从门户内导航进入，或报表区在 Performance/
 #   Finance 下拉；--probe 会在登录后 dump 导航链接可续查）
+# - DataDome 挑战墙再立（2026-12-20 12:12-12:52 NZDT 泳道17 实测）：真
+#   Chrome headed persistent profile 会话判定失效（访问 /login 不弹回
+#   /dashboard），登录页渲染 geo.captcha-delivery.com 交互挑战（正文空、
+#   无表单、25s 不自解）；storage_state 路由同窗同拦。23 分钟冷却后单轮
+#   重试（150s 耐心自解窗）仍拦——本泳道留痕收工（平台侧时间门；反复
+#   自动化重试只会加重 DataDome 评分，恢复靠时间+人工首登窗口）。
+#   证据快照 scripts/tests/fixtures/viator-datadome-20261220.json
 VIATOR_DASHBOARD_URL = ""  # 例：https://partners.viator.com/dashboard（探针核对）
 VIATOR_TILE_SELECTOR = ""
 VIATOR_TILE_TITLE_SELECTOR = ""

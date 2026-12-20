@@ -1,0 +1,25 @@
+{
+  "portal": "gyg",
+  "captured_at_utc": "2026-12-19T23:29:18Z..23:30:14Z",
+  "captured_at_nzdt": "2026-12-20 12:29-12:30",
+  "channel": "real Chrome headed persistent profile (full login re-established: email+password, no OTP page = remember-device; session cookies persisted 7)",
+  "route_verified": "portal https://partner.getyourguide.com/en-us/dashboard/overview embeds Looker dashboards/393 (General performance) + 387 (Activity performance)",
+  "month_filter_verified": {
+    "frame_url": "https://looker.getyourguide.com/embed/dashboards/393?Report+Date=1+month+ago+for+1+month&Chart+%2B+Table+View=Month&embed_domain=partner.getyourguide.com&sdk=2",
+    "chip_rendered": "Report Date is in the last 1 complete month",
+    "matches_target_window": true
+  },
+  "kpi_tiles_state": "STILL BROKEN (4th+ verification of platform-side incident)",
+  "observations": [
+    "393 dashboard body: only [Your next payout (tech issue)] [payment info] [Breakdown (empty)] [Need help?] tiles render",
+    "payout tile text: 'Current tech. issue, will be back soon - in the meantime for payouts see your monthly bill or refer to the booking report'",
+    "Income/Bookings tiles: absent from inner_text dump AND zero svg <text> nodes (no -- svg texts section) AND zero table rows",
+    "387 (Activity performance) renders its tiles (top 5 cities / top activities) but has no Income/Commission data"
+  ],
+  "alternative_sources_hinted_by_platform": [
+    "monthly bill",
+    "booking report"
+  ],
+  "conclusion": "GYG 数值面维持 PROBE-PENDING（平台侧数据层事故 2026-12-20 持续）。瓦片选择器无从钉死（无渲染即无选择器）。备选源（booking report/monthly bill）属新开发面，不在本泳道范围",
+  "screenshot": "~/.config/noda/affiliate-revenue/evidence/20261219T233013Z-probe-gyg.png (operator local)"
+}
