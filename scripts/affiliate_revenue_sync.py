@@ -253,13 +253,52 @@ VIATOR_LANDED_URL_RE = r"partners\.viator\.com/(?!login)"
 #   （Visitors 2/Bookings 0/Commission $0.00）=账号起步期实态，2026-11
 #   月值仍须读月窗实据不推零。证据截图 evidence/20261220T191014Z、
 #   20261220T191313Z-probe-viator.png
-VIATOR_DASHBOARD_URL = ""  # 例：https://partners.viator.com/dashboard（探针核对）
-VIATOR_TILE_SELECTOR = ""
-VIATOR_TILE_TITLE_SELECTOR = ""
-VIATOR_TILE_VALUE_SELECTOR = ""
-VIATOR_COMMISSION_TITLE = "Gross Commission"  # 佣金瓦片标题
-VIATOR_BOOKINGS_TITLE = "Bookings"  # 订单瓦片标题（探针核对确切词形）
-VIATOR_WINDOW_VERIFIED = False  # 瓦片默认窗=上一完成月？探针核实后置 True
+VIATOR_DASHBOARD_URL = ""  # /dashboard 瓦=last 30 days 硬窗（12-20/21 实证）不用
+# 月报源=performance-trends（2026-12-21 早泳道实证：副题「Select date ranges
+# based on the time of booking」+ KPI 对比=vs previous period + Export to CSV
+# (Raw Data) 出口 + /finance 独立路由）。默认窗=滚动 30 天（OCR 证据：
+# 触发器文本「Nov 21, 2026 Dec 20, 2026」），须交互选上一完成月。
+VIATOR_TRENDS_URL = "https://partners.viator.com/reports/performance-trends"
+VIATOR_TILE_SELECTOR = "[class*=\"_gridItem_\"]"  # trends 页 KPI 瓦容器
+    # （12-21 探针实证：role=button div._gridItem_mlxag_43，文本=blob
+    # 「标题 值 0.0% vs previous period」——viator_read_tiles 按精确标题
+    # 前缀解析，title/value 子选择器无独立元素可钉故置空不用）
+VIATOR_TILE_TITLE_SELECTOR = ""  # blob 单串形态无独立标题元素（保留兼容）
+VIATOR_TILE_VALUE_SELECTOR = ""  # 同上
+VIATOR_COMMISSION_TITLE = "Gross Commission"  # 佣金瓦片标题（OCR 12-21 实证词形）
+VIATOR_BOOKINGS_TITLE = "Gross Bookings"  # 订单数瓦片标题（OCR 12-21：计数瓦；
+    # 「Gross Booking Value」才是金额瓦，勿混——探针复核后钉死）
+VIATOR_WINDOW_VERIFIED = True  # 2026-12-21 interact 探针实测：Last Month 预设
+    # 点选即生效（触发器回读 Nov 1, 2026 / Nov 30, 2026），KPI 瓦按新窗渲染
+    # （Visitors 3 / Gross Bookings 0 / Gross Commission $0.00），Export to CSV
+    # 出口在位——月窗=上一完成月语义实证成立
+
+# performance-trends 日期控件交互链（PROBE-PENDING → 12-21 interact 探针钉死；
+# 空串=同步硬失败。交互语义：点触发器→面板（预设项或日历翻月选日）→apply→
+# 触发器文本回读判定窗体生效（window_applied））
+VIATOR_DATE_TRIGGER_SELECTOR = (
+    "input.jumpstart_ui__Input__formInput"
+)  # 日期范围触发器=一对 jumpstart input（start+end，.first=start；2026-12-21
+    # interact 探针实证：OCR 锚点(109,391)+elementFromPoint 宿主定位，点 start
+    # 弹选窗面板；input_value 只存单端日期（start='Nov 1, 2026'），选窗后
+    # nth(0)+nth(1) 拼读判窗生效。面板开时全页 3 个同款 input（第 3 个在
+    # 面板内），nth(0)/nth(1)=工具栏对——窗体回读兜底防点错）
+VIATOR_DATE_PANEL_SELECTOR = (
+    "[class*=\"_datePicker_\"]"
+)  # 触发器点击弹出的选窗面板（12-21 探针实证：预设列+rdp 双月日历容器
+    # _datePicker_tphud_92；内含 _dateRangePickerCalendar_1bo9j_33）
+VIATOR_DATE_PRESET_SELECTOR = (
+    "[class*=\"_dateRangeOption_\"]"
+)  # 「Last Month <月> 1 – <末日>, <年>」预设钮（探针实证九项预设列：This/
+    # Last Week、This Month、Last 30 Days、Last Month、Last 3/6 Months、
+    # YTD、All Time；点选即生效，无 Apply 钮）
+VIATOR_DATE_PREV_MONTH_SELECTOR = (
+    "[aria-label=\"Go to the Previous Month\"]"
+)  # 日历「上月」chevron（rdp-button_previous；备用路径常量，现预设路径优先）
+VIATOR_DAY_CELL_SELECTOR = "[role=gridcell]"  # rdp 日格（备用路径常量）
+VIATOR_DATE_APPLY_SELECTOR = ""    # 无 Apply 钮（12-21 探针实证预设点选即生效；
+    # 常量留空=同步路径不点 apply，window_applied 回读兜底）
+VIATOR_EXPORT_CSV_TEXT = "Export to CSV"  # 出口文本（presence/可点性探针核对用）
 
 # ------------------------------------------------------------- 基础设施 ----
 
@@ -835,27 +874,145 @@ def apply_month_filter(page, month: str) -> None:
         f"目标月={month}）")
 
 
-def viator_fetch(page, month: str) -> PlatformFetch:
-    """Viator Dashboard：Gross Commission/Bookings 瓦片（NZD 口径）。
+def viator_select_month(page, month: str) -> None:
+    """performance-trends 选上一完成月（2026-12-21 interact 探针实证交互链）：
 
-    同 GYG：瓦片默认窗须探针核实为上一完成月才可读数——核实前
-    VIATOR_WINDOW_VERIFIED=False 硬失败；核实后置 True（或钉 Reports/
-    Exports CSV 路线，探针后定）。"""
-    if not VIATOR_DASHBOARD_URL:
-        raise ProbePending("VIATOR_DASHBOARD_URL 未钉死（PROBE-PENDING）——先跑 --probe")
+    1. 点触发器 input.jumpstart_ui__Input__formInput → 弹
+       _datePicker_tphud_92 面板（预设列 + rdp 双月日历）
+    2. 点「Last Month <月> 1 – <末日>, <年>」预设钮（_dateRangeOption_）——
+       预设文本含动态日期，按目标月拼期望文本 has_text 定位；平台该预设
+       无 Apply 钮（点选即生效关面板，12-21 探针实证 apply 候选零匹配）
+    3. 回读触发器值判定窗体生效（window_applied 两词形），不生效=SyncError
+       （上层 with_retry_once 重试一次）
+
+    页面动作定额：触发器+预设=2 次（远低于 ≤6 红线）。"""
+    rng = month_range(month)
+    page.locator(VIATOR_DATE_TRIGGER_SELECTOR).first.click(timeout=15_000)
+    if not VIATOR_DATE_PANEL_SELECTOR:
+        raise ProbePending("VIATOR_DATE_PANEL_SELECTOR 未钉死（PROBE-PENDING）")
+    page.wait_for_selector(VIATOR_DATE_PANEL_SELECTOR, timeout=10_000)
+    if not VIATOR_DATE_PRESET_SELECTOR:
+        raise ProbePending(
+            "VIATOR_DATE_PRESET_SELECTOR 未钉死（PROBE-PENDING）——"
+            "12-21 探针实证预设钮 _dateRangeOption_ 为最省动作路径")
+    # 预设定位走 Python 侧 inner_text 匹配（12-21 dry-run 实测判例：按钮
+    # textContent 混入「Created with Sketch.」SVG 噪声打断词序列，Playwright
+    # filter(has_text=) 正则撞噪声不中；safe_inner_text 出的是干净显示文本）。
+    # 枚举 + 「Last Month」前缀 + window_applied 全区间核对双保险——平台预设
+    # 月份与目标月不符（词形漂移/月份边界）时诚实硬失败。
+    deadline = time.monotonic() + 10
+    preset_el = None
+    while preset_el is None:
+        for el in page.locator(VIATOR_DATE_PRESET_SELECTOR).all():
+            txt = " ".join(safe_inner_text(el).split())
+            if txt.startswith("Last Month") and window_applied(txt, rng):
+                preset_el = el
+                break
+        if preset_el is not None or time.monotonic() >= deadline:
+            break
+        page.wait_for_timeout(500)
+    if preset_el is None:
+        # 现场取证（面板态/预设全集/触发器对值）再硬失败——词形漂移判别用
+        try:
+            presets = [" ".join(safe_inner_text(el).split())[:40]
+                       for el in page.locator(
+                           VIATOR_DATE_PRESET_SELECTOR).all()[:12]]
+            ivals = []
+            for i in range(3):
+                try:
+                    ivals.append(page.locator(VIATOR_DATE_TRIGGER_SELECTOR)
+                                 .nth(i).input_value())
+                except Exception:  # noqa: BLE001
+                    break
+            log(f"FAIL 预设现场取证: url={page.url[:80]} "
+                f"panel_count="
+                f"{page.locator(VIATOR_DATE_PANEL_SELECTOR).count()} "
+                f"preset_count="
+                f"{page.locator(VIATOR_DATE_PRESET_SELECTOR).count()} "
+                f"presets={presets} trigger={ivals}")
+        except Exception as diag_exc:  # noqa: BLE001
+            log(f"FAIL 现场取证自身失败: {type(diag_exc).__name__}")
+        raise SyncError(
+            f"Viator「Last Month」预设未命中期望区间 "
+            f"（want {rng.start_label}..{rng.end_label}）——窗体词形漂移，"
+            "硬失败不猜")
+    preset_el.click(timeout=8_000)
+    page.wait_for_timeout(2_000)
+    # 触发器=一对 jumpstart input（start+end；12-21 探针实证 input_value 只存
+    # 单端日期「Nov 1, 2026」，OCR 可见的双日期=两 input 并排渲染）
+    vals: list[str] = []
+    for i in range(2):
+        try:
+            vals.append(page.locator(VIATOR_DATE_TRIGGER_SELECTOR)
+                        .nth(i).input_value())
+        except Exception:  # noqa: BLE001 — 第二个 input 缺位时空串兜底
+            vals.append("")
+    raw = " ".join(v for v in vals if v)
+    if not window_applied(raw, rng):
+        raise SyncError(
+            f"Viator 月窗选后触发器未回读出目标区间（got={raw[:60]!r} "
+            f"want≈{rng.start_label}..{rng.end_label}）")
+
+
+def viator_read_tiles(page) -> dict[str, str]:
+    """按钉死选择器读 performance-trends KPI 瓦（blob 单串形态，12-21 探针
+    实证：'[class*=_gridItem_]' role=button，文本=标题+值+对比注）。
+    选择器未钉死=ProbePending；wanted 标题缺席=SyncError（不猜数）。"""
+    if not VIATOR_TILE_SELECTOR:
+        raise ProbePending("VIATOR_TILE_SELECTOR 未钉死（PROBE-PENDING）")
+    page.wait_for_selector(VIATOR_TILE_SELECTOR, timeout=NAV_TIMEOUT_MS)
+    wanted = {VIATOR_COMMISSION_TITLE: "commission",
+              VIATOR_BOOKINGS_TITLE: "bookings"}
+    found: dict[str, str] = {}
+    seen: set[str] = set()
+    for tile in page.locator(VIATOR_TILE_SELECTOR).all():
+        txt = " ".join(safe_inner_text(tile).split())
+        if not txt or txt in seen:
+            continue
+        seen.add(txt)
+        try:
+            hit = parse_tile_blob(txt, wanted)
+        except SyncError:
+            continue  # 非 KPI 瓦（或标题漂移瓦）——由 wanted 缺席检查兜底
+        found.update(hit)
+    missing = [k for k in ("commission", "bookings") if k not in found]
+    if missing:
+        raise SyncError(
+            f"Viator KPI 瓦缺失: {missing}（wanted={list(wanted)}；"
+            f"页面瓦文本={sorted(seen)[:8]}）——选择器漂移，硬失败不猜数")
+    return found
+
+
+def viator_fetch(page, month: str) -> PlatformFetch:
+    """Viator performance-trends 月窗取数（NZD 口径）：直达页→选上一完成月
+    （viator_select_month，失败重试一次）→读 KPI 瓦（Gross Commission=佣金、
+    Gross Bookings=订单数；「Gross Booking Value」是金额瓦勿混）。
+
+    数据正确性纪律不变：交互链/瓦片选择器未钉死=ProbePending 硬失败；
+    窗体生效以触发器回读为准；绝不在未核实窗上读数。备选 CSV 路线
+    （Export to CSV (Raw Data) → 解析 raw 数据）探针留待后续批次接续。"""
+    if not VIATOR_TRENDS_URL:
+        raise ProbePending("VIATOR_TRENDS_URL 未钉死（PROBE-PENDING）")
     if not VIATOR_WINDOW_VERIFIED:
         raise ProbePending(
-            "Viator 瓦片默认窗未经核实（近 30 天 vs 自然月）——不读数不猜数；"
-            "--probe 核实后置 VIATOR_WINDOW_VERIFIED=True（或切 Exports CSV 路线）")
+            "Viator 月窗交互未经实弹核实（VIATOR_WINDOW_VERIFIED=False）"
+            "——不读数不猜数；--probe-interact 钉死交互链后置 True")
+    if not (VIATOR_DATE_TRIGGER_SELECTOR and VIATOR_DATE_PANEL_SELECTOR
+            and VIATOR_DATE_PRESET_SELECTOR):
+        raise ProbePending(
+            "Viator 日期控件交互链选择器未钉死（PROBE-PENDING）——"
+            "先跑 --probe-interact 钉死并填常量")
     POLITE.wait()
-    page.goto(VIATOR_DASHBOARD_URL, wait_until="domcontentloaded",
-              timeout=NAV_TIMEOUT_MS)
-    tiles = _read_tiles(
-        page, VIATOR_TILE_SELECTOR, VIATOR_TILE_TITLE_SELECTOR,
-        VIATOR_TILE_VALUE_SELECTOR,
-        {VIATOR_COMMISSION_TITLE: "commission",
-         VIATOR_BOOKINGS_TITLE: "bookings"},
-        "Viator")
+
+    def _once():
+        page.goto(VIATOR_TRENDS_URL, wait_until="domcontentloaded",
+                  timeout=NAV_TIMEOUT_MS)
+        page.wait_for_timeout(8_000)  # SPA 挂载
+        viator_select_month(page, month)
+        page.wait_for_timeout(6_000)  # 数据按新窗重渲染
+        return viator_read_tiles(page)
+
+    tiles = with_retry_once(_once, "Viator 月窗取数")
     return PlatformFetch(commission=parse_money(tiles["commission"]),
                          bookings=parse_count(tiles["bookings"]))
 
@@ -1026,6 +1183,617 @@ def probe_dump(page, url: str, portal: str, frame_goto: str = "") -> None:
         pass
 
 
+# ------------------------------------------ Viator 日期控件交互探针 ----
+
+# 触发器文本日期形（OCR 12-21 实证：「Nov 21, 2026 Dec 20, 2026」）
+_DATE_TEXT_RE = re.compile(r"[A-Z][a-z]{2} \d{1,2}, \d{4}")
+# 预设项文本候选（「上一（完成）月」语义；预设命中=最省动作路径）
+_PRESET_TEXT_RE = re.compile(
+    r"last\s+(complete\s+)?month|previous\s+month|prior\s+month", re.I)
+# apply/确认钮文本候选
+_APPLY_TEXTS = ("Apply", "Done", "OK", "Update", "Set dates", "Save", "Confirm")
+
+
+def _dump_els(scope, hints: list[str], label: str, limit: int = 50) -> None:
+    """dump 可见候选元素（tag/testid/aria/class/text 摘要）——交互探针每步
+    取证用；单元素失败跳过不出整轮。"""
+    print(f"  -- {label} --")
+    seen: set[str] = set()
+    for hint in hints:
+        try:
+            els = scope.locator(hint).all()[:limit]
+        except Exception:  # noqa: BLE001
+            continue
+        for el in els:
+            try:
+                if not el.is_visible():
+                    continue
+            except Exception:  # noqa: BLE001
+                continue
+            txt = " ".join(safe_inner_text(el).split())[:80]
+            try:
+                tag = el.evaluate("e => e.tagName.toLowerCase()")
+                testid = el.evaluate("e => e.getAttribute('data-testid') || ''")
+                aria = el.evaluate("e => e.getAttribute('aria-label') || ''")
+                cls = el.evaluate(
+                    "e => (e.className && e.className.baseVal !== undefined)"
+                    " ? e.className.baseVal : String(e.className || '')")
+                if not txt:
+                    # inner_text 盲区兜底（SVG/非常规节点，12-21 判例）
+                    txt = " ".join(
+                        (el.evaluate("e => e.textContent || ''")
+                         or "").split())[:80]
+            except Exception:  # noqa: BLE001
+                continue
+            cls = str(cls)[:70]
+            key = f"{tag}|{testid}|{aria}|{txt}|{cls}"
+            if not (txt or aria or testid) or key in seen:
+                continue
+            seen.add(key)
+            print(f"    [{hint}] <{tag}> testid={testid!r} aria={aria!r} "
+                  f"class={cls!r} text={txt!r}")
+
+
+def _find_date_trigger(page) -> list[dict]:
+    """找日期范围触发器候选：可见元素文本含 MMM D, YYYY；优先双日期（完整
+    区间）、其次子树更小（更深节点=真触发器而非整条工具栏）。"""
+    sel = ("button, [role=button], [class*=date], [class*=Date], "
+           "[class*=range], [class*=Range], [class*=picker], [class*=Picker]")
+    try:
+        loc = page.locator(sel)
+        n = loc.count()
+    except Exception:  # noqa: BLE001
+        return []
+    cands: list[dict] = []
+    for i in range(min(n, 150)):
+        el = loc.nth(i)
+        try:
+            if not el.is_visible():
+                continue
+        except Exception:  # noqa: BLE001
+            continue
+        txt = ""
+        try:
+            # textContent 而非 inner_text：SVG/非常规节点 inner_text 会抛
+            # "Node is not an HTMLElement"（12-21 早泳道判例），textContent 恒稳
+            txt = " ".join(
+                (el.evaluate("e => e.textContent || ''") or "").split())
+        except Exception:  # noqa: BLE001
+            continue
+        hits = _DATE_TEXT_RE.findall(txt)
+        if not hits:
+            continue
+        try:
+            depth = el.evaluate("e => e.querySelectorAll('*').length")
+        except Exception:  # noqa: BLE001
+            depth = 9999
+        cands.append({"el": el, "ndates": len(hits), "depth": depth,
+                      "text": txt[:80]})
+    cands.sort(key=lambda c: (-c["ndates"], c["depth"]))
+    return cands
+
+
+def _click_first(scope, selector: str, what: str, timeout_ms: int = 6_000):
+    """点首个可见匹配（交互探针用）；失败返回 None 并留日志。"""
+    try:
+        loc = scope.locator(selector)
+        for i in range(min(loc.count(), 10)):
+            el = loc.nth(i)
+            try:
+                if not el.is_visible():
+                    continue
+            except Exception:  # noqa: BLE001
+                continue
+            el.click(timeout=timeout_ms)
+            log(f"interact 点击 {what} 成功（第 {i + 1} 个匹配）")
+            return el
+        log(f"WARN interact {what}: 无可见匹配（{selector}）")
+    except Exception as exc:  # noqa: BLE001
+        log(f"WARN interact 点击 {what} 失败: {type(exc).__name__}: {exc}")
+    return None
+
+
+def _click_day(page, day: int, rng: "MonthRange", what: str):
+    """点日历日格：优先 aria-label 全日期形「November 1, 2026」（平台 en-US
+    口径），退而精确文本=日数字（可能误中邻月邻日——点击后 dump 已选态供
+    核对）。命中返回元素，未命中 None（如实留日志）。"""
+    loc = page.locator("[role=gridcell], td, [class*='day' i], [class*='Day']")
+    n = min(loc.count(), 150)
+    month_name, year = rng.label.split()
+    full = f"{month_name} {day}, {year}"
+    for i in range(n):
+        el = loc.nth(i)
+        try:
+            if not el.is_visible():
+                continue
+        except Exception:  # noqa: BLE001
+            continue
+        txt = " ".join(safe_inner_text(el).split())
+        try:
+            aria = el.evaluate("e => e.getAttribute('aria-label') || ''")
+        except Exception:  # noqa: BLE001
+            aria = ""
+        if full.lower() in (aria or "").lower():
+            el.click(timeout=6_000)
+            log(f"interact 点击日格 {what}（aria={aria[:50]!r}）")
+            return el
+    for i in range(n):
+        el = loc.nth(i)
+        try:
+            if not el.is_visible():
+                continue
+        except Exception:  # noqa: BLE001
+            continue
+        txt = " ".join(safe_inner_text(el).split())
+        if txt == str(day):
+            el.click(timeout=6_000)
+            log(f"WARN interact 日格按裸文本命中 {what}（text={txt!r}）"
+                f"——邻月邻日误选风险，见已选态 dump")
+            return el
+    log(f"WARN interact 日格未命中 {what}（day={day}）")
+    return None
+
+
+# 主文档 + open shadow root 深查：找「MMM D, YYYY」文本的最深承载元素
+# （12-21 interact 探针实证：触发器文本渲染在屏（OCR 确认）但不在主 frame
+# light DOM 的 button/[role=button]/[class*=date] 候选集内——textContent 级
+# 深查定位真身（iframe/-shadow/canvas 判别用，evaluate 本地动作不占定额））
+_JS_DEEP_DATE_SEARCH = """
+() => {
+  const re = /[A-Z][a-z]{2} \\d{1,2}, \\d{4}/;
+  const cls = (e) => {
+    if (!e) return '';
+    const c = (e.className && e.className.baseVal !== undefined)
+      ? e.className.baseVal : e.className;
+    return String(c || '');
+  };
+  const out = [];
+  const walk = (root, where) => {
+    let els;
+    try { els = root.querySelectorAll('*'); } catch (e) { return; }
+    for (const el of els) {
+      if (el.shadowRoot) walk(el.shadowRoot, where + el.tagName.toLowerCase()
+        + '::shadow>');
+      const t = el.textContent || '';
+      if (re.test(t) && el.children.length === 0) {
+        out.push({
+          where: where,
+          tag: el.tagName.toLowerCase(),
+          cls: cls(el).slice(0, 80),
+          text: t.replace(/\\s+/g, ' ').trim().slice(0, 80),
+          parentTag: el.parentElement ? el.parentElement.tagName.toLowerCase()
+            : '',
+          parentCls: cls(el.parentElement).slice(0, 80),
+        });
+      }
+    }
+  };
+  walk(document, '');
+  return out.slice(0, 20);
+}
+"""
+
+
+def _probe_deep_date_diagnosis(page) -> None:
+    """触发器候选为空时的深查诊断（全 body 文本 + shadow 深查 + 帧枚举）。"""
+    try:
+        full_body = " ".join(
+            (page.locator("body").inner_text() or "").split())
+        print(f"    [body-full] {full_body[:3000]!r}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"    [body-full] 取文失败: {type(exc).__name__}")
+    try:
+        hits = page.evaluate(_JS_DEEP_DATE_SEARCH)
+        if hits:
+            print(f"    [shadow-deep] 主文档命中 {len(hits)} 处：")
+            for h in hits:
+                print(f"      where={h['where']!r} <{h['tag']}> "
+                      f"class={h['cls']!r} text={h['text']!r} "
+                      f"parent=<{h['parentTag']}> class={h['parentCls']!r}")
+        else:
+            print("    [shadow-deep] 主文档（含 open shadow root）零命中"
+                  "——疑在 iframe/closed shadow/canvas")
+    except Exception as exc:  # noqa: BLE001
+        print(f"    [shadow-deep] evaluate 失败: {type(exc).__name__}: {exc}")
+    try:
+        for f in page.frames:
+            if f.url in ("about:blank",) or "usercentrics" in f.url:
+                continue
+            if len(page.frames) <= 1:
+                break
+            try:
+                ftxt = " ".join(
+                    (f.locator("body").inner_text() or "").split())
+            except Exception:  # noqa: BLE001 — 跨域帧不可读
+                ftxt = "<不可读>"
+            print(f"    [frame] name={f.name!r} url={f.url[:120]!r} "
+                  f"body[:400]={ftxt[:400]!r}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"    [frame] 枚举失败: {type(exc).__name__}: {exc}")
+
+
+def _find_input_trigger(page) -> list[dict]:
+    """二级触发器猎手：<input>/<textarea> 的 live value 含日期形或类名含
+    date/range/calendar。12-21 探针判例：触发器文本 OCR 在屏但 textContent/
+    innerText/open-shadow/iframe 全零命中——input.value 是唯一还没查的文本
+    容器（input value 不进任何 DOM 文本查询）。返回带 rect 的描述列表。"""
+    try:
+        return page.evaluate("""
+() => Array.from(document.querySelectorAll('input, textarea')).map(e => {
+  const r = e.getBoundingClientRect();
+  return {type: e.type || '', value: (e.value || '').slice(0, 60),
+          placeholder: e.placeholder || '',
+          cls: String(e.className || '').slice(0, 90),
+          readOnly: !!e.readOnly, disabled: !!e.disabled,
+          rect: [Math.round(r.x), Math.round(r.y),
+                 Math.round(r.width), Math.round(r.height)]
+}).filter(e => /[A-Z][a-z]{2} \\d{1,2}, \\d{4}/.test(e.value)
+          || e.type === 'date' || /date|range|calendar/i.test(e.cls))
+""")
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _click_rect(page, rect: list[int], what: str):
+    """按 bounding rect 中心坐标点击（hash 类名 input 的稳妥点法）。"""
+    try:
+        x, y, w, h = rect
+        if w <= 0 or h <= 0:
+            log(f"WARN interact {what}: rect 尺寸异常 {rect}")
+            return None
+        page.mouse.click(x + w / 2, y + h / 2)
+        log(f"interact 坐标点击 {what} 成功（rect={rect}）")
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log(f"WARN interact 坐标点击 {what} 失败: {type(exc).__name__}: {exc}")
+        return None
+
+
+def _ocr_anchor_xy(png: Path, viewport_w: int):
+    """tesseract TSV 找「Nov …, YYYY」同排词锚 → CSS 像素坐标（dpr=png 宽/
+    视口宽换算；本机依赖 brew tesseract，失败返回 None）。三级猎手用：
+    触发器文本 OCR 在屏但 DOM 文本查询全零命中（12-21 判例）——坐标是最后
+    的普适通路（canvas/closed shadow/伪元素通吃）。"""
+    try:
+        proc = subprocess.run(
+            ["tesseract", str(png), "stdout", "--psm", "3", "tsv"],
+            capture_output=True, text=True, timeout=90)
+    except (subprocess.SubprocessError, OSError):
+        return None
+    rows = [line.split("\t") for line in proc.stdout.splitlines()]
+    if not rows or "text" not in rows[0]:
+        return None
+    hdr = rows[0]
+    ic, lc, tc, wc, hc = (hdr.index(k) for k in
+                          ("text", "left", "top", "width", "height"))
+    dpr = 1.0
+    try:
+        data = png.read_bytes()
+        pw, _ = struct.unpack(">II", data[16:24])
+        dpr = pw / max(viewport_w, 1)
+    except Exception:  # noqa: BLE001
+        pass
+    words: dict[str, tuple[int, int, int, int]] = {}
+    for r in rows[1:]:
+        if len(r) <= ic:
+            continue
+        t = r[ic].strip()
+        if t and t not in words:
+            words[t] = (int(r[lc]), int(r[tc]), int(r[wc]), int(r[hc]))
+    nov = words.get("Nov")
+    y26 = words.get("2026")
+    if not (nov and y26 and abs(nov[1] - y26[1]) < 25):
+        return None
+    x = (nov[0] + nov[2] / 2) / dpr
+    y = (nov[1] + nov[3] / 2) / dpr
+    return (int(x), int(y))
+
+
+def _element_at(page, x: int, y: int):
+    """elementFromPoint 宿主判定（closed shadow 内容命中点返回宿主元素）。"""
+    try:
+        return page.evaluate(
+            "([x, y]) => { const el = document.elementFromPoint(x, y);"
+            " if (!el) return null;"
+            " const cls = (el.className && el.className.baseVal !== undefined)"
+            "   ? el.className.baseVal : el.className;"
+            " return {tag: el.tagName.toLowerCase(),"
+            "  cls: String(cls || '').slice(0, 100), id: el.id || '',"
+            "  txt: (el.textContent || '').replace(/\\s+/g, ' ')"
+            "    .trim().slice(0, 60)}; }", [x, y])
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def probe_viator_interact(page, month: str, screenshot_dir: Path) -> None:
+    """Viator performance-trends 日期控件交互探针（#720 接续点 12-21：早泳道
+    3 发钉了源落点，本探针钉交互链）。
+
+    页面动作定额 ≤6（红线：Viator 请求最少化）：直达页 1 + 触发器 ≤1 +
+    预设或翻月 ≤1 + 选日 ≤2 + apply ≤1；dump/截图/evaluate 是本地动作不占
+    定额。每步先 dump 后动作；会话失效（落 /login）或 DataDome 挑战=如实
+    停手（不硬撞、不自动重登）。目标月=上一完成月（默认）或 --month。"""
+    rng = month_range(month)
+    print(f"===== Viator interact 探针（目标月={month}，"
+          f"预期区间 {rng.start_label}..{rng.end_label}）=====")
+    actions = 0
+    POLITE.wait()
+    page.goto(VIATOR_TRENDS_URL, wait_until="domcontentloaded",
+              timeout=NAV_TIMEOUT_MS)
+    actions += 1
+    page.wait_for_timeout(12_000)  # SPA 挂载
+    cur = page.url
+    print(f"  [action {actions}] goto → {cur}")
+    if "/login" in cur:
+        shot(page, "probe-viator-interact-session-dead", screenshot_dir)
+        print("FAIL 会话失效（落 /login）——如实停手（不自动重登，"
+              "DataDome 评分敏感；先 --login headed 落会话再探）")
+        return
+    body = safe_inner_text(page.locator("body"))[:600]
+    if "captcha-delivery" in (page.content() or "").lower():
+        shot(page, "probe-viator-interact-datadome", screenshot_dir)
+        print("FAIL DataDome 挑战出现——如实停手留证据（不硬撞）")
+        return
+    print(f"  [page] {body!r}")
+    shot(page, "probe-viator-1-trends", screenshot_dir)
+
+    # 1) 触发器：钉死选择器优先（快路），否则元素/输入/OCR 三级猎手
+    clicked = None
+    if VIATOR_DATE_TRIGGER_SELECTOR:
+        try:
+            page.locator(VIATOR_DATE_TRIGGER_SELECTOR).first.click(
+                timeout=6_000)
+            actions += 1
+            clicked = {"text": VIATOR_DATE_TRIGGER_SELECTOR}
+            print(f"  [action {actions}] 钉死选择器点击触发器"
+                  f"（{VIATOR_DATE_TRIGGER_SELECTOR}）")
+        except Exception as exc:  # noqa: BLE001
+            print(f"  WARN 钉死触发器选择器点击失败（继续猎手）: "
+                  f"{type(exc).__name__}: {exc}")
+    cands = [] if clicked is not None else _find_date_trigger(page)
+    print(f"  -- 触发器候选 {len(cands)} 个 --")
+    for c in cands[:6]:
+        print(f"    ndates={c['ndates']} depth={c['depth']} text={c['text']!r}")
+    if not cands and clicked is None:
+        # 二级猎手：input live value（12-21 判例：触发器文本不进 DOM 文本查询）
+        inputs = _find_input_trigger(page)
+        if not inputs:
+            # 三级猎手：OCR 锚点 + elementFromPoint 宿主（canvas/closed shadow
+            # /伪元素通吃的最后通路；探针机依赖 brew tesseract）
+            print("  -- 元素级+input 级候选全空，走 OCR 锚点三级猎手 --")
+            try:
+                vw = (page.viewport_size or {}).get("width") \
+                    or page.evaluate("window.innerWidth")
+            except Exception:  # noqa: BLE001
+                vw = 1280
+            png = screenshot_dir / (
+                datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                + "-probe-viator-toolbar.png")
+            try:
+                screenshot_dir.mkdir(parents=True, exist_ok=True)
+                page.screenshot(path=str(png))
+            except Exception as exc:  # noqa: BLE001
+                print(f"  FAIL 工具栏截图失败: {type(exc).__name__}: {exc}")
+                _probe_deep_date_diagnosis(page)
+                shot(page, "probe-viator-interact-no-trigger", screenshot_dir)
+                return
+            anchor = _ocr_anchor_xy(png, vw)
+            if anchor is None:
+                print("FAIL OCR 锚点未命中（Nov…2026 同排词未找到）——如实停手")
+                _probe_deep_date_diagnosis(page)
+                shot(page, "probe-viator-interact-no-trigger", screenshot_dir)
+                return
+            print(f"  OCR 锚点 css=({anchor[0]}, {anchor[1]})")
+            host = _element_at(page, anchor[0], anchor[1])
+            print(f"  elementFromPoint 宿主: {host}")
+            if not host:
+                print("FAIL 锚点处无宿主元素——如实停手留诊断")
+                _probe_deep_date_diagnosis(page)
+                shot(page, "probe-viator-interact-no-trigger", screenshot_dir)
+                return
+            cls_token = next((t for t in str(host.get("cls", "")).split()
+                              if t), "")
+            sel = (f"{host['tag']}.{cls_token}" if cls_token and host["tag"]
+                   not in ("html", "body") else "")
+            done = None
+            if sel:
+                try:
+                    page.locator(sel).first.click(timeout=6_000)
+                    done = sel
+                except Exception as exc:  # noqa: BLE001
+                    print(f"  WARN 宿主选择器点击失败（{sel}）: "
+                          f"{type(exc).__name__}: {exc}")
+            if done is None:
+                try:
+                    page.mouse.click(anchor[0], anchor[1])
+                    done = f"坐标({anchor[0]},{anchor[1]})"
+                except Exception as exc:  # noqa: BLE001
+                    print(f"  FAIL 坐标点击也失败: {type(exc).__name__}: {exc}")
+                    shot(page, "probe-viator-interact-trigger-dead",
+                         screenshot_dir)
+                    return
+            actions += 1
+            print(f"  [action {actions}] 三级猎手点击成功（{done}）")
+            clicked = {"text": f"ocr-anchor host={host}"}
+        else:
+            print(f"  -- input 触发器候选 {len(inputs)} 个 --")
+            for r in inputs[:6]:
+                print(f"    type={r['type']!r} value={r['value']!r} "
+                      f"placeholder={r['placeholder']!r} cls={r['cls']!r} "
+                      f"readOnly={r['readOnly']} rect={r['rect']}")
+            target = inputs[0]
+            if target.get("disabled"):
+                print("FAIL input 触发器 disabled——如实停手")
+                shot(page, "probe-viator-interact-input-disabled",
+                     screenshot_dir)
+                return
+            if _click_rect(page, target["rect"], f"input 触发器 "
+                           f"value={target['value']!r}"):
+                actions += 1
+                page.wait_for_timeout(2_500)
+                clicked = {"text": target["value"]}
+            else:
+                print("FAIL input 触发器点不动——如实停手留 dump")
+                shot(page, "probe-viator-interact-trigger-dead",
+                     screenshot_dir)
+                return
+        clicked_debug = clicked  # noqa: F841 — 调试留痕
+    elif clicked is None:
+        for c in cands[:2]:
+            try:
+                c["el"].click(timeout=6_000)
+                actions += 1
+                clicked = c
+                print(f"  [action {actions}] 点击触发器 text={c['text']!r}")
+                break
+            except Exception as exc:  # noqa: BLE001
+                print(f"  WARN 触发器点击失败 text={c['text']!r}: "
+                      f"{type(exc).__name__}: {exc}")
+        if clicked is None:
+            print("FAIL 触发器两个候选都点不动——如实停手留 dump")
+            shot(page, "probe-viator-interact-trigger-dead", screenshot_dir)
+            return
+        clicked_debug = clicked  # noqa: F841 — 调试留痕
+    page.wait_for_timeout(2_500)  # 面板弹出动画
+
+    # 2) 面板全量 dump（预设项/日历/apply 候选一次取齐）
+    _dump_els(page, ["[role=dialog]", "[class*=popover]", "[class*=Popover]",
+                     "[class*=calendar]", "[class*=Calendar]", "[class*=picker]",
+                     "[class*=Picker]", "[class*=menu]", "[class*=Menu]",
+                     "[class*=dropdown]", "[class*=Dropdown]", "[class*=panel]",
+                     "[class*=Panel]", "[class*=overlay]", "[class*=Overlay]",
+                     "[class*=jumpstart_ui__Popover]", "[class*=Shortcut]",
+                     "[class*=shortcut]", "[class*=Range]", "[class*=range]"],
+              "面板容器候选")
+    _dump_els(page, ["button"], "面板内全部按钮（预设/apply 候选）", limit=60)
+    _dump_els(page, ["[aria-label]"], "带 aria-label 元素（chevron/日格）",
+              limit=60)
+    _dump_els(page, ["[role=gridcell]", "td", "[class*=day]", "[class*=Day]",
+                     "[class*=Date]", "[class*=date]"],
+              "日历日格候选", limit=60)
+    try:
+        n_in = page.locator("input.jumpstart_ui__Input__formInput").count()
+        print(f"  [count] input.jumpstart_ui__Input__formInput 全页 "
+              f"{n_in} 个（触发器唯一性核对）")
+    except Exception:  # noqa: BLE001
+        pass
+    shot(page, "probe-viator-2-panel-open", screenshot_dir)
+
+    # 3) 选月：预设路径（最省动作）或日历路径（翻月+月初/月末两连点）
+    preset_clicked = False
+    try:
+        ploc = page.locator("button, [role=button], [class*=option], "
+                            "[class*=item]").filter(
+            has_text=_PRESET_TEXT_RE)
+        for i in range(min(ploc.count(), 10)):
+            el = ploc.nth(i)
+            try:
+                if not el.is_visible():
+                    continue
+            except Exception:  # noqa: BLE001
+                continue
+            txt = " ".join(safe_inner_text(el).split())[:60]
+            el.click(timeout=6_000)
+            actions += 1
+            preset_clicked = True
+            print(f"  [action {actions}] 点击预设项 text={txt!r}")
+            page.wait_for_timeout(9_000)  # 点选即生效+数据按新窗重渲染
+            break
+    except Exception as exc:  # noqa: BLE001
+        print(f"  WARN 预设路径失败: {type(exc).__name__}: {exc}")
+    if not preset_clicked:
+        print("  -- 无预设项，走日历路径：翻月 + 选月初/月末 --")
+        prev = _click_first(
+            page, "[aria-label*='revious' i], [class*='prev' i]",
+            "上月 chevron")
+        if prev is not None:
+            actions += 1
+            page.wait_for_timeout(1_200)
+            _dump_els(page, ["[class*=calendar]", "[class*=Calendar]",
+                             "[class*=month]", "[class*=Month]"],
+                      "翻月后日历头（应为目标月）", limit=30)
+        day_start = _click_day(page, 1, rng, f"月初（{rng.start_label}）")
+        if day_start is not None:
+            actions += 1
+            page.wait_for_timeout(600)
+            _dump_els(page, ["[aria-selected=true]", "[class*=selected]",
+                             "[class*=Selected]"], "已选态 dump（起点）",
+                      limit=20)
+            day_end = _click_day(page, rng.days, rng,
+                                 f"月末（{rng.end_label}）")
+            if day_end is not None:
+                actions += 1
+                page.wait_for_timeout(600)
+                _dump_els(page, ["[aria-selected=true]", "[class*=selected]",
+                                 "[class*=Selected]"], "已选态 dump（区间）",
+                          limit=20)
+        shot(page, "probe-viator-3-selected", screenshot_dir)
+
+    # 4) apply（动作 ≤1）
+    _dump_els(page, ["[class*=apply]", "[class*=Apply]", "[class*=footer]",
+                     "[class*=Footer]"], "apply 区候选")
+    apply_sel = ",".join(f"button:has-text('{t}')" for t in _APPLY_TEXTS)
+    apply_btn = _click_first(page, apply_sel, "apply/确认钮")
+    if apply_btn is not None:
+        actions += 1
+        page.wait_for_timeout(8_000)  # 按新窗重取数渲染
+
+    # 5) apply 后取证：触发器回读（input_value 优先——12-21 判例：可见文本
+    # 不进 DOM 文本查询）+ KPI 瓦 blob + Export CSV 出口
+    print(f"  [post-apply] page url={page.url} actions={actions}/6")
+    try:
+        vals = []
+        for i in range(3):
+            try:
+                vals.append(page.locator(VIATOR_DATE_TRIGGER_SELECTOR)
+                            .nth(i).input_value())
+            except Exception:  # noqa: BLE001
+                break
+        print(f"    触发器 input_values={vals!r}")
+        joined = " ".join(v for v in vals if v)
+        print(f"    window_applied={window_applied(joined, rng)}（want "
+              f"{rng.start_label}..{rng.end_label}）")
+    except Exception as exc:  # noqa: BLE001
+        print(f"    WARN 触发器回读失败: {type(exc).__name__}: {exc}")
+    _dump_els(page, ["[class*=tile]", "[class*=Tile]", "[class*=kpi]",
+                     "[class*=_gridItem_]", "[class*=card]", "[class*=stat]",
+                     "[class*=Stat]"],
+              "KPI 瓦候选（钉 VIATOR_TILE_* 用）", limit=60)
+    try:
+        for tile in page.locator("[class*=\"_gridItem_\"]").all()[:10]:
+            t = " ".join(safe_inner_text(tile).split())
+            if t:
+                print(f"    [tile] {t[:90]!r}")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        csv_loc = page.get_by_text(VIATOR_EXPORT_CSV_TEXT).first
+        csv_n = page.get_by_text(VIATOR_EXPORT_CSV_TEXT).count()
+        if csv_n:
+            print(f"    Export CSV 出口在位（{csv_n} 处，首处 text="
+                  f"{safe_inner_text(csv_loc)[:60]!r}）——本探针不实点"
+                  f"（省一次服务端导出请求）")
+        else:
+            print("    WARN Export CSV 出口未找到")
+    except Exception as exc:  # noqa: BLE001
+        print(f"    WARN Export CSV 探测失败: {type(exc).__name__}: {exc}")
+    shot(page, "probe-viator-4-applied", screenshot_dir)
+    print(f"===== interact 探针收工（动作 {actions}/6）=====")
+
+
+def run_probe_interact(creds: GyxCredentials | None, session: BrowserSession,
+                       month: str, screenshot_dir: Path = EVIDENCE_DIR) -> int:
+    """--probe-interact 主流程：persistent/storage 会话直达 performance-trends
+    （跳过独立会话预检省一次导航；落 /login 即会话失效=如实停）。"""
+    del creds  # 探针不做自动登录（会话失效如实停，见 probe_viator_interact）
+    ctx = session.make_ctx(STORAGE_VIATOR)
+    page = ctx.new_page()
+    probe_viator_interact(page, month, screenshot_dir)
+    if ctx is not session._ctx:
+        ctx.close()
+    return 0
+
+
 # --------------------------------------------------------------- 主流程 ----
 
 
@@ -1036,6 +1804,93 @@ def last_completed_month(now: datetime | None = None) -> str:
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     prev = month_start - timedelta(days=1)
     return prev.strftime("%Y-%m")
+
+
+# ------------------------------------------------- Viator 月窗交互逻辑 ----
+
+# en-US 月名（performance-trends 触发器/日历实证口径：触发器文本「Nov 21,
+# 2026 Dec 20, 2026」=MMM D, YYYY；日历头=MMMM YYYY。不依赖 locale 模块——
+# 平台界面语言固定英文，硬编码最稳）
+MONTH_NAMES = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+MONTH_ABBRS = [name[:3] for name in MONTH_NAMES]
+
+
+@dataclass(frozen=True)
+class MonthRange:
+    """目标月交互所需全部标签/换算（Viator en-US 界面口径）。"""
+    month: str        # YYYY-MM
+    label: str        # 日历头形：「November 2026」
+    start_label: str  # 触发器/日历选日形：「Nov 1, 2026」
+    end_label: str    # 「Nov 30, 2026」
+    days: int         # 30
+
+
+def month_range(month: str) -> MonthRange:
+    """YYYY-MM → MonthRange（非法输入硬失败，不猜）。天数用月首减一法
+    （12 月→次年 1 月首减一；与 last_completed_month 同套路）。"""
+    try:
+        y, m = int(month[:4]), int(month[5:7])
+    except (ValueError, IndexError) as exc:
+        raise SyncError(f"月份格式非法: {month!r}") from exc
+    if not (1 <= m <= 12):
+        raise SyncError(f"月份越界: {month!r}")
+    nxt = date(y + 1, 1, 1) if m == 12 else date(y, m + 1, 1)
+    days = (nxt - date(y, m, 1)).days
+    return MonthRange(
+        month=month,
+        label=f"{MONTH_NAMES[m - 1]} {y}",
+        start_label=f"{MONTH_ABBRS[m - 1]} 1, {y}",
+        end_label=f"{MONTH_ABBRS[m - 1]} {days}, {y}",
+        days=days,
+    )
+
+
+def window_applied(trigger_text: str, rng: MonthRange) -> bool:
+    """选窗后生效判定：触发器回读文本应含目标区间（两种实证词形都认——
+    12-21 探针实证：预设项文本用短形「Nov 1 – 30, 2026」（en dash U+2013），
+    滚动窗触发器用双日期长形「Nov 21, 2026 Dec 20, 2026」）；空白归一含
+    NBSP→空格。防「点了预设但没生效」假成功。"""
+    t = " ".join((trigger_text or "").replace("\u00a0", " ").split())
+    abbr = MONTH_ABBRS[int(rng.month[5:7]) - 1]
+    y = rng.month[:4]
+    short = f"{abbr} 1 \u2013 {rng.days}, {y}"
+    hyphen = f"{abbr} 1 - {rng.days}, {y}"
+    return (rng.start_label in t and rng.end_label in t) \
+        or short in t or hyphen in t
+
+
+def parse_tile_blob(blob: str, wanted: dict[str, str]) -> dict[str, str]:
+    """KPI 瓦 blob 解析：performance-trends 瓦片渲染为「标题 值 额外注」
+    单串（12-21 探针实证：'Gross Commission $0.00' / 'Visitors 2 0.0% vs
+    previous period'）——精确标题前缀匹配 + 首个后随 token=值。标题缺席/
+    值 token 缺失=SyncError（不猜数）。"""
+    t = " ".join(blob.replace("\u00a0", " ").split())
+    for title, key in wanted.items():
+        if t == title or t.startswith(title + " "):
+            rest = t[len(title):].strip()
+            value = rest.split(" ")[0] if rest else ""
+            if not value:
+                raise SyncError(f"KPI 瓦 {title!r} 值 token 缺失: {blob!r}")
+            return {key: value}
+    raise SyncError(f"KPI 瓦标题未命中 wanted={list(wanted)}: {blob[:60]!r}")
+
+
+def with_retry_once(fn, what: str):
+    """交互失败重试一次（2026-12-21 任务口径：日期控件交互失败重试一次，
+    不暴力多试——DataDome 评分敏感）。两次全败折算 SyncError 硬失败。"""
+    try:
+        return fn()
+    except Exception as first:  # noqa: BLE001 — 首败归一重试
+        log(f"WARN {what} 首次失败（{type(first).__name__}: {first}），重试一次")
+        try:
+            return fn()
+        except Exception as second:  # noqa: BLE001
+            raise SyncError(
+                f"{what} 重试一次后仍失败: {type(second).__name__}: {second}"
+            ) from second
 
 
 def run_sync(month: str, dry_run: bool, creds: GyxCredentials | None,
@@ -1064,7 +1919,7 @@ def run_sync(month: str, dry_run: bool, creds: GyxCredentials | None,
         page = ctx.new_page()
         viator_portal(ctx, page, creds, use_storage_state=use_storage)
         via = viator_fetch(page, month)
-        shot(page, f"viator-dashboard-{month}", screenshot_dir)
+        shot(page, f"viator-trends-{month}", screenshot_dir)
         session.save_storage(ctx, STORAGE_VIATOR)
         if ctx is not session._ctx:
             ctx.close()
@@ -1198,6 +2053,9 @@ def main() -> int:
                     help="headed 手动登录，落 storage_state（launchd 前置步骤）")
     ap.add_argument("--probe", action="store_true",
                     help="探针：dump 两后台候选选择器（钉死常量用）")
+    ap.add_argument("--probe-interact", action="store_true",
+                    help="Viator performance-trends 日期控件交互探针（点触发器"
+                         "→选上一完成月→apply 全链取证；动作定额 ≤6 页面动作）")
     ap.add_argument("--month", help="覆盖目标月 YYYY-MM（默认上一完成月）")
     # ---- 反爬突破泳道（issue-720-crawler 2026-12-19）----
     ap.add_argument("--browser-channel", default="",
@@ -1245,7 +2103,8 @@ def main() -> int:
                  f"ops_metrics 未写入脏数（硬失败口径）")
 
     try:
-        if not (args.login or args.probe or args.force) and not _sync_gate_open():
+        if not (args.login or args.probe or args.probe_interact or args.force) \
+                and not _sync_gate_open():
             return 0  # 一天最多一次闸：不启动浏览器直接退出
         from playwright.sync_api import sync_playwright
         creds: GyxCredentials | None = None
@@ -1266,6 +2125,9 @@ def main() -> int:
                     return run_probe(creds, session, args.platform,
                                      screenshot_dir, args.probe_url,
                                      args.frame_goto)
+                if args.probe_interact:
+                    return run_probe_interact(creds, session, month,
+                                              screenshot_dir)
                 rc = run_sync(month, args.dry_run, creds, session,
                               args.platform, screenshot_dir)
                 if rc == 0 and not args.dry_run:

@@ -1,0 +1,40 @@
+{
+  "portal": "viator",
+  "issue": "noda-apps#720 A 分项接续（performance-trends 月报日期控件交互钉选）",
+  "captured_at_utc": ["2026-12-20T21:28Z", "2026-12-20T21:31Z", "2026-12-20T21:36Z", "2026-12-20T21:40Z", "2026-12-20T21:47Z"],
+  "captured_at_nzdt": ["2026-12-21 10:28", "2026-12-21 10:31", "2026-12-21 10:36", "2026-12-21 10:40", "2026-12-21 10:47"],
+  "channel": "real Chrome headed persistent profile (~/.noda/affiliate-crawler-profile, --disable-blink-features=AutomationControlled)",
+  "target": "https://partners.viator.com/reports/performance-trends",
+  "datadome": "零挑战（8 连发探针+dry-run 全程无 captcha-delivery 痕迹；早泳道三连探针同窗零挑战）",
+  "date_control_discovery": {
+    "symptom": "日期文本 OCR 在屏（Nov 21, 2026 Dec 20, 2026）但 textContent/innerText/input.value/open-shadowRoot/iframe 全零命中（body 全文亦无）",
+    "resolution": "tesseract TSV 锚点 css=(109,391) + document.elementFromPoint → 宿主=input.jumpstart_ui__Input__formInput（jumpstart_ui 设计系）",
+    "structure": "触发器=一对 jumpstart input（start+end 并排渲染）；点击 start 弹选窗面板 _datePicker_tphud_92（内含 _dateRangePickerCalendar_1bo9j_33：九项预设列 + react-day-picker rdp- 双月日历）",
+    "presets": ["This Week Dec 21 – 27, 2026", "Last Week Dec 14 – 20, 2026", "This Month Dec 1 – 20, 2026", "Last 30 Days Nov 21 – Dec 20, 2026", "Last Month Nov 1 – 30, 2026", "Last 3 Months Sep 21 – Dec 21, 2026", "Last 6 Months Jun 21 – Dec 21, 2026", "Year To Date Jan 1 – Dec 21, 2026", "All Time Oct 26 – Dec 21, 2026"],
+    "apply_button": "无（预设点选即生效关面板；apply/done/update/save/confirm 全零匹配实证）",
+    "gotcha_textcontent_noise": "按钮 textContent 混入 'Created with Sketch.' SVG 噪声打断词序列（'Last MonthCreated with Sketch.Nov 1...'）——filter(has_text=) 词序正则不中；safe_inner_text 出干净显示文本，预设定位走 Python 侧枚举",
+    "gotcha_input_value": "input_value 只存单端日期（'Nov 1, 2026'）——窗体回读须 nth(0)+nth(1) 拼读"
+  },
+  "last_month_preset_verified": {
+    "action_count": "3/6（goto + 点触发器 + 点预设）",
+    "trigger_readback": ["Nov 1, 2026", "Nov 30, 2026", "Nov 1 – 30, 2026"],
+    "window_applied": true,
+    "tiles_after": ["Visitors 3 vs previous period", "Gross Bookings 0 0.0% vs previous period", "Visitor Conversion Rate 0% 0.0% vs previous period", "Gross Booking Value $0.00 0.0% vs previous period", "Gross Commission $0.00 0.0% vs previous period"],
+    "export_csv": "出口在位 2 处（'Export to CSV (Raw Data)'）——探针未实点（省一次服务端导出请求），可点性=在位+同页面常规按钮家法"
+  },
+  "dry_run_full_chain": {
+    "command": "affiliate_revenue_sync.py --dry-run --platform viator --browser-channel chrome --headless false --user-data-dir ~/.noda/affiliate-crawler-profile --no-alert --force",
+    "result": "2026-11 Viator commission=NZ$0.00 / bookings=0，RC 0（真零值=账号起步期实态）",
+    "db_write": "无（dry-run 纪律）",
+    "screenshot": "evidence/20261220T214816Z-viator-trends-2026-11.png（触发器 OCR=Nov 1, 2026 Nov 30, 2026）"
+  },
+  "pinned_constants": {
+    "VIATOR_TRENDS_URL": "https://partners.viator.com/reports/performance-trends",
+    "VIATOR_DATE_TRIGGER_SELECTOR": "input.jumpstart_ui__Input__formInput",
+    "VIATOR_DATE_PANEL_SELECTOR": "[class*=\"_datePicker_\"]",
+    "VIATOR_DATE_PRESET_SELECTOR": "[class*=\"_dateRangeOption_\"]",
+    "VIATOR_WINDOW_VERIFIED": true
+  },
+  "viator_requests_day_total": "当日页面加载合计 9 次（早泳道 3 + 本泳道 6），每轮交互动作 ≤3/6 红线",
+  "screenshot": "see ~/.config/noda/affiliate-revenue/evidence/ (operator local, not committed)"
+}
