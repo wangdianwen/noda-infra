@@ -284,6 +284,100 @@ check("SVG 节点=空串不炸", mod.safe_inner_text(_SvgNode()) == "")
 check("普通元素=正常取文",
       mod.safe_inner_text(_HtmlNode()) == "Gross Commission $0.00")
 
+# ------------------------------------------------- month_range ----
+# 2026-12-21 接续：Viator 日期控件交互需要目标月的日历头/月初/月末标签与
+# 天数（en-US 界面口径硬编码，不依赖 locale）。
+print("[month_range 月窗标签换算]")
+r_nov = mod.month_range("2026-11")
+check("2026-11 label=November 2026", r_nov.label == "November 2026",
+      f"got={r_nov.label!r}")
+check("2026-11 start_label=Nov 1, 2026", r_nov.start_label == "Nov 1, 2026",
+      f"got={r_nov.start_label!r}")
+check("2026-11 end_label=Nov 30, 2026", r_nov.end_label == "Nov 30, 2026",
+      f"got={r_nov.end_label!r}")
+check("2026-11 days=30", r_nov.days == 30)
+r_feb_leap = mod.month_range("2024-02")
+check("闰年 2024-02 days=29",
+      r_feb_leap.days == 29 and r_feb_leap.end_label == "Feb 29, 2024",
+      f"days={r_feb_leap.days} end={r_feb_leap.end_label!r}")
+r_feb = mod.month_range("2025-02")
+check("平年 2025-02 days=28",
+      r_feb.days == 28 and r_feb.end_label == "Feb 28, 2024".replace("2024", "2025"),
+      f"days={r_feb.days} end={r_feb.end_label!r}")
+r_dec = mod.month_range("2026-12")
+check("12 月 days=31", r_dec.days == 31 and r_dec.label == "December 2026")
+r_jan = mod.month_range("2027-01")
+check("次年 1 月 label=January 2027", r_jan.label == "January 2027")
+expect_sync_error("月份越界=硬失败", mod.month_range, "2026-13")
+expect_sync_error("月份非数=硬失败", mod.month_range, "2026-ab")
+
+# ------------------------------------------- window_applied ----
+# 触发器回读两种实证词形：长形（双日期）+ 短形（en dash 区间，预设项词形）；
+# NBSP 归一。
+print("[window_applied 窗体生效判定]")
+check("长形双日期命中",
+      mod.window_applied("Nov 1, 2026 Nov 30, 2026", r_nov))
+check("长形双日期（NBSP 归一）命中",
+      mod.window_applied("Nov\u00a01,\u00a02026 Nov\u00a030,\u00a02026", r_nov))
+check("短形 en dash（预设词形）命中",
+      mod.window_applied("Nov 1 \u2013 30, 2026", r_nov))
+check("短形 hyphen 降级命中", mod.window_applied("Nov 1 - 30, 2026", r_nov))
+check("滚动窗（未选对）不命中",
+      not mod.window_applied("Nov 21, 2026 Dec 20, 2026", r_nov))
+check("空文本不命中", not mod.window_applied("", r_nov))
+check("跨月短形不命中 11 月窗",
+      not mod.window_applied("Sep 21 \u2013 Dec 21, 2026", r_nov))
+
+# ------------------------------------------- parse_tile_blob ----
+# 12-21 探针实证：KPI 瓦=blob 单串「标题 值 0.0% vs previous period」，
+# 精确标题前缀 + 首个后随 token=值（绝不猜数）。
+print("[parse_tile_blob KPI 瓦 blob 解析]")
+WANTED = {"Gross Commission": "commission", "Gross Bookings": "bookings"}
+check("佣金瓦 blob",
+      mod.parse_tile_blob("Gross Commission $0.00", WANTED)
+      == {"commission": "$0.00"})
+check("订单瓦 blob（带对比注）",
+      mod.parse_tile_blob("Gross Bookings 0 0.0% vs previous period", WANTED)
+      == {"bookings": "0"})
+check("访客瓦 blob（无数值百分比前置）",
+      mod.parse_tile_blob("Visitors 3 vs previous period",
+                          {"Visitors": "visitors"}) == {"visitors": "3"})
+check("NBSP blob 归一",
+      mod.parse_tile_blob("Gross\u00a0Commission\u00a0$12.34", WANTED)
+      == {"commission": "$12.34"})
+expect_sync_error("标题未命中=硬失败", mod.parse_tile_blob,
+                  "Unknown Tile 5", WANTED)
+expect_sync_error("值 token 缺失=硬失败", mod.parse_tile_blob,
+                  "Gross Commission", WANTED)
+expect_sync_error("空 blob=硬失败", mod.parse_tile_blob, "", WANTED)
+
+# ------------------------------------------- with_retry_once ----
+# 12-21 任务口径：日期控件交互失败重试一次（不暴力多试）；两次全败折算
+# SyncError。
+print("[with_retry_once 失败重试一次]")
+attempts = {"n": 0}
+
+
+def _flaky_interact():
+    attempts["n"] += 1
+    if attempts["n"] == 1:
+        raise RuntimeError("transient")
+    return "ok"
+
+
+check("首败重试成功", mod.with_retry_once(_flaky_interact, "测试交互") == "ok")
+check("恰好重试一次（共 2 发）", attempts["n"] == 2, f"attempts={attempts['n']}")
+
+
+def _always_fail():
+    attempts["n"] += 1
+    raise RuntimeError("boom")
+
+
+expect_sync_error("两次全败=SyncError", mod.with_retry_once,
+                  _always_fail, "测试交互")
+check("全败恰好两发", attempts["n"] == 4, f"attempts={attempts['n']}")
+
 # ------------------------------------------------------------- 汇总 ----
 print(f"\n{PASS} passed, {len(FAIL)} failed")
 if FAIL:
