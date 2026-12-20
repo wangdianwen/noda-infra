@@ -643,12 +643,15 @@ restore_docker()
 }
 
 # -------- dev 仓构建产物（level 1） --------
-# 12h 内有产物更新视为活跃开发中，跳过（避免打断当天验证）。
+# 主检构建合法，保留 12h 宽限（活跃开发不打断）。
+# 泳道 worktree 禁止构建（noda-apps CLAUDE.md「worktree 内禁止构建」硬规则 + 仓内
+# enforce-no-worktree-build.mjs 机械闸），其 .next/out 属违规残留：>1h 无新构建活动
+# 且 pgrep 无进程引用即回收（2026-12-20 判例：4 泳道违规全量构建，6 泳道 ~40G 压满盘）。
 # 2026-11-29 增：覆盖两处泳道根的 nearby/web（原仅主仓 + wt107-*）。
 clean_dev_build_outputs()
 {
-    log "-- dev 构建产物（.next / out，>12h 无更新）--"
-    local web out
+    log "-- dev 构建产物（主检 >12h；泳道违规产物 >1h 且无进程引用）--"
+    local web out mmin age_kind lane_root
     local -a webs=("$PROJECT_HOME/noda-apps/nearby/web")
     local d
     for d in "$PROJECT_HOME/noda-apps/.worktrees"/*/nearby/web \
@@ -659,13 +662,27 @@ clean_dev_build_outputs()
     done
     for web in "${webs[@]}"; do
         [ -d "$web" ] || continue
+        case "$web" in
+            "$PROJECT_HOME/noda-apps/nearby/web")
+                mmin=720; age_kind="12h"; lane_root="" ;;
+            *)
+                mmin=60; age_kind="泳道违规产物 1h"; lane_root="${web%/nearby/web}" ;;
+        esac
+        if [ -n "$lane_root" ] && pgrep -f "$lane_root" >/dev/null 2>&1; then
+            log "  跳过 ${web}（泳道有进程引用，不判违规产物）"
+            continue
+        fi
         for out in "$web/.next" "$web/out"; do
             [ -e "$out" ] || continue
-            if find "$out" -type f -mmin -720 -print -quit 2>/dev/null | grep -q .; then
-                log "  跳过 ${out}（12h 内有构建活动）"
+            if find "$out" -type f -mmin -"$mmin" -print -quit 2>/dev/null | grep -q .; then
+                log "  跳过 ${out}（${age_kind} 内有构建活动）"
                 continue
             fi
-            log "  清理: $out"
+            if [ "$mmin" = 60 ]; then
+                log "  清理（泳道违规产物，>1h 无活动）: $out"
+            else
+                log "  清理: $out"
+            fi
             do_rm "$out"
         done
     done

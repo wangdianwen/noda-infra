@@ -305,7 +305,7 @@ chk "fetch 以 tree= 字段查询为主查询（桩响应无 building 字段，t
 chk "含 max(number) 塌缩防线（12-15 误诊翻转：丢条目=在途槽失保护=#1841 通道）" 'grep -q "max_tree" "$SCRIPT" && grep -q "max_full" "$SCRIPT"'
 chk "含 mtime 宽限防线（newermt）"          'grep -q "newermt" "$SCRIPT"'
 
-echo; echo "【场景 J】与主仓平级的泳道 noda-apps-wt-*：超过 12h 的 dev 构建产物要清，新鲜的不动"
+echo; echo "【场景 J】与主仓平级的泳道 noda-apps-wt-*：泳道违规产物（.next/out）>1h 无活动即清（2026-12-20 收紧，原 12h；泳道禁建规则），新鲜的不动"
 LJ="noda-apps-wt-999-x/nearby/web"
 mk "$PH/$LJ/.next/server/app/a.rsc"; mk "$PH/$LJ/.next/types/routes.d.ts"; mk "$PH/$LJ/out/en.html"; mk "$PH/$LJ/src/app.tsx"
 touch -t "$(date -v-13H +%Y%m%d%H%M)" "$PH/$LJ/.next/server/app/a.rsc" "$PH/$LJ/.next/types/routes.d.ts"
@@ -356,6 +356,24 @@ chk "未并入的泳道保留"                'exp noda-apps-wt-991-open/nearby/
 chk "已并入但有进程在用的泳道保留"      'exp noda-apps-wt-994-busy/nearby/web/src/lane994.tsx && has "skip noda-apps-wt-994-busy (process referencing it)"'
 chk "没在 git 登记的同名目录保留"      'exp noda-apps-wt-993-plain/nearby/web/src/a.tsx && has "skip noda-apps-wt-993-plain (not a registered worktree)"'
 chk "被回收泳道的分支仍留在仓库里"     '$G -C "$R" rev-parse --verify -q issue-merged >/dev/null'
+kill "$BUSY" 2>/dev/null; wait "$BUSY" 2>/dev/null; BUSY=""
+
+echo; echo "【场景 J2】泳道违规产物收紧（2026-12-20 判例）：1h~12h 之间的泳道 .next 也清（泳道禁建）；有进程引用的泳道不动；主检 12h 线不变"
+# 判例：4 泳道违规全量构建（单泳道 12G，6 泳道 ~40G）把盘压到 10G——泳道产物不再享受 12h 宽限。
+P1="$PH/noda-apps-wt-995-stale/nearby/web/.next"; P2="$PH/noda-apps-wt-996-proc/nearby/web/.next"; P3="$PH/noda-apps/nearby/web/.next"
+mk "$P1/server/app/b.rsc"; mk "$P2/server/app/c.rsc"; mk "$P3/server/app/m.rsc"
+touch -t "$(date -v-2H +%Y%m%d%H%M)" "$P1/server/app/b.rsc" "$P2/server/app/c.rsc" "$P3/server/app/m.rsc"
+# 起一个命令行里带该泳道路径的进程（守卫靠 pgrep -f 判活；不能用 sh -c 'sleep' 形态，macOS sh 会 exec 掉丢路径）
+sh -c 'while :; do sleep 1; done' "$PH/noda-apps-wt-996-proc" & BUSY=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -f "$PH/noda-apps-wt-996-proc" >/dev/null && break; sleep 0.2; done
+chk "夹具：三份 .next 都是 2h 前（1h 线外、12h 线内）" '! find "'"$P1"'" "'"$P2"'" "'"$P3"'" -type f -mmin -110 -print -quit 2>/dev/null | grep -q .'
+chk "夹具：996 泳道有进程引用" 'pgrep -f "'"$PH/noda-apps-wt-996-proc"'" >/dev/null'
+O=$(DRY_RUN="" clean_dev_build_outputs 2>&1)
+[ -n "${DG_DEBUG:-}" ] && printf '%s\n' "$O"
+chk "泳道 1h~12h 的 .next 已清（旧 12h 线会漏）"  'gonep noda-apps-wt-995-stale/nearby/web/.next'
+chk "有进程引用的泳道产物保留"                    'exp noda-apps-wt-996-proc/nearby/web/.next/server/app/c.rsc && has "泳道有进程引用"'
+chk "主检 2h 的 .next 保留（12h 线不变）"          'exp noda-apps/nearby/web/.next/server/app/m.rsc'
+chk "泳道清理行注明违规产物与 1h 线"               'has "清理（泳道违规产物，>1h 无活动）"'
 kill "$BUSY" 2>/dev/null; wait "$BUSY" 2>/dev/null; BUSY=""
 
 # ---- Jenkins 家目录配额守卫（2026-12-15）：超限逐级回收，闲置克隆整体回检出 ----
