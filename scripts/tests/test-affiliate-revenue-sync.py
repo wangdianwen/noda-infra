@@ -215,6 +215,75 @@ gate.wait()
 gap = time.monotonic() - t0
 check("两次动作间隔 ≥ min_interval", gap >= 0.05, f"gap={gap:.3f}s")
 
+# ------------------------------------------------- tg_alert 重试 ----
+# 2026-12-21 08:05 launchd 班实证：单发被瞬时 Errno 54 Connection reset
+# 吞掉（WARN TG 告警发送失败）→ 加 3 次线性退避重试，全败才放弃。
+print("[tg_alert 重试]")
+real_sleep, real_urlopen_tg = time.sleep, mod.urllib.request.urlopen
+real_tg_env, real_polite_wait = mod.load_tg_env, mod.POLITE.wait
+try:
+    mod.load_tg_env = lambda: ("tok", "chat")
+    mod.POLITE.wait = lambda: None
+    sleeps: list[float] = []
+    time.sleep = lambda s: sleeps.append(s)
+
+    tg_state = {"n": 0}
+
+    def _flaky(req, timeout=0):  # noqa: ARG001
+        tg_state["n"] += 1
+        if tg_state["n"] < 3:
+            raise OSError("[Errno 54] Connection reset by peer")
+        return _FakeResp(b"{}")
+
+    calls: list[int] = []
+    mod.urllib.request.urlopen = lambda req, timeout=0: (
+        calls.append(1), _flaky(req, timeout))[1]
+    mod.tg_alert("测试：前两次抖动第三次成功")
+    check("抖动后第 3 次送达", len(calls) == 3, f"calls={len(calls)}")
+    check("线性退避 2s+4s", sleeps == [2.0, 4.0], f"sleeps={sleeps}")
+
+    def _always_reset(req, timeout=0):  # noqa: ARG001
+        calls.append(1)
+        raise OSError("[Errno 54] Connection reset by peer")
+
+    calls.clear()
+    mod.urllib.request.urlopen = _always_reset
+    try:
+        mod.tg_alert("测试：三次全败不抛异常")
+        check("全败=放弃且不阻断", len(calls) == 3, f"calls={len(calls)}")
+    except Exception as exc:  # noqa: BLE001
+        check("全败=放弃且不阻断", False, f"异常外泄: {exc}")
+
+    mod.load_tg_env = lambda: None
+    calls.clear()
+    mod.tg_alert("测试：通道未配置零请求")
+    check("通道未配置=零请求不阻断", calls == [], f"calls={len(calls)}")
+finally:
+    time.sleep = real_sleep
+    mod.urllib.request.urlopen = real_urlopen_tg
+    mod.load_tg_env = real_tg_env
+    mod.POLITE.wait = real_polite_wait
+
+# ------------------------------------------- safe_inner_text SVG 防护 ----
+# 2026-12-21 Viator performance-trends 探针实证：[class*=filter] 命中 SVG
+# 节点 inner_text 抛 "Node is not an HTMLElement" 把整轮 dump 炸掉。
+print("[safe_inner_text SVG 防护]")
+
+
+class _SvgNode:
+    def inner_text(self):
+        raise Exception("Node is not an HTMLElement")
+
+
+class _HtmlNode:
+    def inner_text(self):
+        return "Gross Commission $0.00"
+
+
+check("SVG 节点=空串不炸", mod.safe_inner_text(_SvgNode()) == "")
+check("普通元素=正常取文",
+      mod.safe_inner_text(_HtmlNode()) == "Gross Commission $0.00")
+
 # ------------------------------------------------------------- 汇总 ----
 print(f"\n{PASS} passed, {len(FAIL)} failed")
 if FAIL:
