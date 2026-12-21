@@ -58,3 +58,6 @@ docker/volumes/history/alert_history.json
 
 # ZCode 会话本地工件（plans 等，不入库）
 .zcode/
+
+# 本仓主 checkout 的 noda-apps 便利软链（check-env-coverage.sh 默认路径依赖，不入库）
+/noda-apps
