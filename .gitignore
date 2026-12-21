@@ -55,3 +55,6 @@ docker/volumes/static-stg/
 docker/volumes/crawler-logs/
 docker/volumes/ops-logs/
 docker/volumes/history/alert_history.json
+
+# ZCode 会话本地工件（plans 等，不入库）
+.zcode/
