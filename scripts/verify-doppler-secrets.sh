@@ -31,7 +31,8 @@ fi
 PROJECT="${1:-noda}"
 CONFIG="${2:-prd}"
 
-# 预期密钥列表（18 个，排除 VITE_* 和备份系统密钥；2026-09-12 移除 KEYCLOAK_*——已下线）
+# 预期密钥列表（排除 VITE_* 和备份系统密钥；2026-09-12 移除 KEYCLOAK_*——已下线；
+# 2026-12-23 #762 加入 GOOGLE_MAPS_EMBED_KEY——Google Maps Embed API key）
 EXPECTED_SECRETS=(
     "POSTGRES_USER"
     "POSTGRES_PASSWORD"
@@ -52,6 +53,7 @@ EXPECTED_SECRETS=(
     "RESEND_API_KEY"
     "GOOGLE_OAUTH_CLIENT_ID"
     "GOOGLE_OAUTH_CLIENT_SECRET"
+    "GOOGLE_MAPS_EMBED_KEY"
     "TOKEN_SECRET"
     "NGINX_SSL_CERT_B64"
     "NGINX_SSL_KEY_B64"
