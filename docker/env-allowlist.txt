@@ -198,3 +198,6 @@ NEARBY_PLACE_EXPAND_LLM_LIMIT
 #   NEARBY_SCENE_ASSET_BASE（#515 P1 L3 场景卡素材基址，svgscene.go：有默认值
 #   https://noda.co.nz/images/nearby/pool/，仅预发/本地覆盖用可选旋钮）。
 NEARBY_SCENE_ASSET_BASE
+
+# #759 可选旋钮（缺省=优先级地板代码硬编码 {affiliate-weave,picks,ask}，env 仅追加）
+NEARBY_LLM_BUDGET_PRIORITY_FEATURES
