@@ -886,8 +886,9 @@ def test_flood32_attack_priority_over_browser_shape(ip_ban):
     assert ttl == 30 * 24 * 3600 and reason.startswith("attack-urls")
 
 
-# ---- 2026-12-19 豁免配额帽 + 阈值窗口归一（103.76.164.234 browser-burst
-#      滥用判例，业主裁定）----
+# ---- 2026-12-19 阈值窗口归一（103.76.164.234 browser-burst 滥用判例）；
+#      2026-12-23 豁免配额帽废除→真人证据免疫（业主本人误封判例，业主裁定
+#      「能区分人与机器即可，极端真人=连续 2-3h 深度浏览」）----
 
 def test_flood_tier_threshold_scales_with_window(ip_ban):
     """阈值按 300s 标准窗折算：标准窗=设计原值；cron 每分钟化后 60s 窗
@@ -901,31 +902,51 @@ def test_flood_tier_threshold_scales_with_window(ip_ban):
     assert ip_ban.flood_tier_threshold(1, 0, 1) == 1     # 窗口下限保护
 
 
-def test_flood32_browser_exempt_cap_3rounds(ip_ban):
-    """豁免配额帽：24h 内满 3 轮停用豁免（判例：100-134 req/min 骑豁免）——
-    第 4 轮按浏览器档折算阈值封禁；WARP 真人单次爆发（帽内）不受影响"""
-    assert ip_ban.BROWSER_EXEMPT_CAP == 3
-    # 帽内（0~2 轮已记账）→ 豁免照旧 None
-    assert ip_ban.decide_flood32(100, 0, 5, 0, 0, NOW, 60,
-                                 exempt_rounds_24h=0) is None
-    assert ip_ban.decide_flood32(100, 0, 5, 0, 0, NOW, 60,
-                                 exempt_rounds_24h=2) is None
-    # 满帽 3 轮 → 第 4 轮不再豁免：100 req/60s ≥ 折算浏览器档 60 → 封
-    reason, ttl = ip_ban.decide_flood32(100, 0, 5, 0, 0, NOW, 60,
-                                        exempt_rounds_24h=3)
-    assert "browser-tier" in reason and "first" in reason
-    assert ttl == ip_ban.BAN_TTL == 7 * 24 * 3600
-    # 满帽 + 7 天内有洪水前科 → 复犯 7 天
-    reason, ttl = ip_ban.decide_flood32(100, 0, 5, 0, NOW - 3600, NOW, 60,
-                                        exempt_rounds_24h=3)
-    assert ttl == ip_ban.BAN_TTL and "repeat" in reason
-    # 满帽但子阈值（<60/60s）→ 仍不封（无豁免可给但阈值没到）
-    assert ip_ban.decide_flood32(59, 0, 5, 0, 0, NOW, 60,
-                                 exempt_rounds_24h=3) is None
-    # 严档（夹 bot-UA）不走豁免、不受帽影响：30 req/60s ≥ 折算严档 12
-    reason, ttl = ip_ban.decide_flood32(30, 1, 0, 0, 0, NOW, 60,
-                                        exempt_rounds_24h=0)
-    assert "strict-tier" in reason
+def test_flood32_human_evidence_immunity_no_cap(ip_ban):
+    """真人证据免疫无轮数帽：signals≥3 或 304≥1 即放行，同一连续会话跨多少
+    个 cron 轮都不失免。12-19 配额帽把业主本人 One NZ v6 连续浏览的第 4 分钟
+    当第 4 轮滥用误封 7 天（105/66/99/67 req/min、signals 41/12/23），当日废除"""
+    assert not hasattr(ip_ban, "BROWSER_EXEMPT_CAP")    # 帽常量与记账通道已撤
+    assert not hasattr(ip_ban, "BROWSER_EXEMPT_WINDOW")
+    assert not hasattr(ip_ban, "exempt_round_note")
+    for _round in range(4):                             # 连续轮次永不累积失免
+        assert ip_ban.decide_flood32(100, 0, 5, 0, 0, NOW, 60) is None
+
+
+def test_flood32_304_counts_as_human_evidence(ip_ban):
+    """304=真浏览器缓存校验回源铁证（与 persist 判据同源）：零生命周期信号的
+    缓存复验分钟也享真人免疫"""
+    assert ip_ban.decide_flood32(100, 0, 0, 0, 0, NOW, 60, n304=2) is None
+
+
+def test_flood32_deep_user_3h_replay_never_banned(ip_ban):
+    """锚定场景（业主 2026-12-23）：深度真人连续刷 3 小时——逐分钟窗口回放
+    业主当日实测速率族（105/66/99/67 req/min，signals 41/12/23/9），180 轮全放行"""
+    rates = [(105, 41), (66, 12), (99, 23), (67, 9)]
+    for minute in range(180):
+        cnt, sig = rates[minute % 4]
+        verdict = ip_ban.decide_flood32(cnt, 0, sig, 0, 0, NOW, 60)
+        assert verdict is None, "minute %d: %s" % (minute, verdict)
+
+
+def test_flood32_superhuman_rate_over_ceiling_banned(ip_ban):
+    """真人免疫天花板：>300 req/min（BROWSER_IMMUNITY_REQ=1500 按 300s 标准窗
+    折算）非人速——冒充真人证据（蓄意刷生命周期端点攒 signals）的洪水照封
+    （数据拉取 7 天，屡教不改升永封）；贴线 300/min 仍免疫"""
+    assert ip_ban.human_rate_ceiling(300) == 1500
+    assert ip_ban.human_rate_ceiling(60) == 300
+    assert ip_ban.human_rate_ceiling(216) == 1080
+    assert ip_ban.human_rate_ceiling(1) == 5    # 1s 窗折算=5 req（5/s=300/min 比例一致）
+    assert ip_ban.decide_flood32(300, 0, 50, 0, 0, NOW, 60, n304=9) is None
+    reason, ttl = ip_ban.decide_flood32(301, 0, 50, 0, 0, NOW, 60, n304=9)
+    assert "browser-tier" in reason and ttl == ip_ban.BAN_TTL_FIRST
+
+
+def test_flood32_no_evidence_browser_tier_unchanged(ip_ban):
+    """零真人证据（signals=0、n304=0）纯浏览器 UA：浏览器档阈值闸不变
+    （60/min 折算）——安全网语义不受免疫通道影响"""
+    reason, ttl = ip_ban.decide_flood32(100, 0, 0, 0, 0, NOW, 60)
+    assert "browser-tier" in reason and ttl == ip_ban.BAN_TTL_FIRST
 
 
 def test_is_repeat_offender_3_strikes_in_60d(ip_ban):
@@ -938,17 +959,6 @@ def test_is_repeat_offender_3_strikes_in_60d(ip_ban):
         [now - 59 * 86400, now - 3600, now - 60], now)
     assert not ip_ban.is_repeat_offender(
         [now - 61 * 86400, now - 3600, now - 60], now)   # 最旧一笔出窗
-
-
-def test_exempt_round_note_records_only_real_saves(ip_ban):
-    """豁免记账只认「真被救下」：帽内且过折算阈值才记 1 轮；子阈值流量
-    （CGNAT 共享出口低速真人）与满帽后一律不入账"""
-    recs = ip_ban.exempt_round_note([], 100, 60, NOW)
-    assert recs == [NOW]
-    assert ip_ban.exempt_round_note(recs, 59, 60, NOW) == recs      # 子阈值不记
-    full = recs + [NOW - 1, NOW - 2]
-    assert len(full) == ip_ban.BROWSER_EXEMPT_CAP
-    assert ip_ban.exempt_round_note(full, 100, 60, NOW) == full     # 满帽不记
 
 
 def test_attack_re_wp_probe_paths(ip_ban):
