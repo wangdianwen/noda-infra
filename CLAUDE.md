@@ -75,7 +75,9 @@ jobs 容器维持原 recreate（非用户面）。
 | 操作 | 脚本 |
 |------|------|
 | 全量部署（基础设施+应用） | `bash scripts/deploy/deploy-infrastructure-prod.sh` |
-| 部署应用（后端容器 + 产品静态站） | Jenkins `noda-apps` Pipeline（参数 PRODUCT + LAYER；normal: preprod 验证 + 人工批准；fast: hotfix 直发） |
+| 部署应用（后端容器 + 产品静态站） | Jenkins `noda-apps` Pipeline（参数 PRODUCT + LAYER；恒直发 prod——2026-12-19 业主拍板 e85ce3a 撤 Deploy Pre-prod/Human Approval 双阶段，4 stages：Queue Gate→Test→Build→Deploy Prod） |
+
+> preprod 刷新模型（e85ce3a 判例）：preprod 环境/桶保留、**不再逐班刷新**，验证需求时手动刷新——api 面 `docker compose -f docker/docker-compose.preprod-local.yml up -d --force-recreate preprod-noda-api`（env 走 Doppler prd_pre 导出）；static 面 `_publish_static_to_stg <product>`（fs 后端蓝绿）。`pipeline_deploy_preprod` 为留置死代码（无调用方），勿当活路径引用。
 
 > legacy 单容器手动回退已于 2026-09-10 全部移除（脚本 + 旧容器均删）。紧急回退：`docker run` 启动保留在 r4s 的 `noda-apps:56fd05aa` 镜像（挂载 noda-network、env 参照 git 历史中 env-noda-apps.env），或用 pipeline 重发上一个 SHA 的三容器镜像。
 
