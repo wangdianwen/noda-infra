@@ -104,6 +104,11 @@ services:
       GOOGLE_OAUTH_CLIENT_ID: "${GOOGLE_OAUTH_CLIENT_ID:-}"
       GOOGLE_OAUTH_CLIENT_SECRET: "${GOOGLE_OAUTH_CLIENT_SECRET:-}"
       AUTH_STATE_SECRET: "${AUTH_STATE_SECRET:-}"
+      # Maps Embed API key（#762 mapsembed）：值走 Doppler prd_pre 导出（部署 shell
+      # eval export 白名单已含 GOOGLE_MAPS_EMBED_KEY）——r4s 远程路径经
+      # env-noda-api-preprod.env envsubst 注入，本地 compose 路径此前漏了本行，
+      # 键永远进不了容器（2026-12-24 实测 503 优雅降级形态复现）。
+      GOOGLE_MAPS_EMBED_KEY: "${GOOGLE_MAPS_EMBED_KEY:-}"
       ALLOWED_ORIGINS: "https://auth-preprod.noda.co.nz,https://www-preprod.noda.co.nz,https://admin-preprod.noda.co.nz,https://comments-preprod.noda.co.nz"
       ADMIN_ALLOWED_EMAILS: "wangdw2012@gmail.com,dryrun-admin@noda.test"
       COMMENT_SERVICE_KEY: "${COMMENT_SERVICE_KEY:-}"
