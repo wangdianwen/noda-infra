@@ -84,3 +84,36 @@ docker run --rm -v "$TMP/nginx:/etc/nginx:ro" --entrypoint nginx noda-static:714
 ## 2026-10-22 追补（主线协调修正）
 
 - A2-④ 收窄为 `/{city}/(event|place)`：`news|deals` 城市页新旧同 URL（批2 桶静态页原地承接），代理给 Go 会同路径回环。已同步 noda.test 镜像块；`nginx -t` 复验通过。
+
+## 2026-12-26 追补（#784 验证实证：配方四个新桩）
+
+原配方（2026-10-22 版）在含 ip-blacklist.map.conf（2026-12-19+）的树上会挂在四处，
+#784 分支实测补桩如下——只动测试副本，真配置零改动：
+
+```sh
+TMP=$(mktemp -d) && cp -R config/nginx "$TMP/nginx"
+cp config/nginx/ssl/noda.dev.{crt,key} "$TMP/nginx/ssl/" 2>/dev/null || {
+  mkdir -p "$TMP/nginx/ssl" && cp ~/Project/noda-infra/config/nginx/ssl/noda.dev.{crt,key} "$TMP/nginx/ssl/"; }
+CID=$(docker create --entrypoint true noda-static:<tag>)
+docker cp "$CID:/etc/nginx/mime.types" "$TMP/nginx/" && mkdir -p "$TMP/nginx/geo" \
+  && docker cp "$CID:/etc/nginx/geo/dbip-city-lite.mmdb" "$TMP/nginx/geo/" && docker rm "$CID"
+# 桩1 rl429：geo 动态黑名单镜像目录（宿主 ops-logs 面容器内不可见）+ 可写 error 目标
+STUB=$(mktemp -d) && mkdir -p "$STUB/rl429/nginx-geo" && : > "$STUB/rl429/nginx-geo/stub.geo" \
+  && : > "$STUB/rl429/rl429.log"
+# 桩2 ip-blacklist glob：Docker-on-Mac 的 musl glob(GLOB_NOCHECK) 对 virtiofs 匹配
+#   失败会原样回传模式串 → nginx open("*.geo") 报错（prod 真文件真 Linux 无此象）。
+#   测试副本换成具体文件：sed -i '' 's|include /var/log/rl429/nginx-geo/\*.geo;|include /var/log/rl429/nginx-geo/stub.geo;|' "$TMP/nginx/conf.d/ip-blacklist.map.conf"
+# 桩3 zh-longtail 数据面：conf.d 薄壳 include /var/noda-static/nginx-conf/zh-longtail-301.map.conf
+#   （r4s 运行时文件）——用本机 noda-apps 最近一次构建产物顶上：
+mkdir -p "$STUB/nginx-conf" && cp ~/Project/noda-apps/nearby/web/scripts/generated/zh-longtail-301.conf \
+  "$STUB/nginx-conf/zh-longtail-301.map.conf"
+docker run --rm -v "$TMP/nginx:/etc/nginx:ro" -v "$STUB/rl429:/var/log/rl429" \
+  -v "$STUB/nginx-conf:/var/noda-static/nginx-conf:ro" --entrypoint nginx noda-static:<tag> -t
+# → syntax is ok / test is successful
+```
+
+行为级验证（#784 cdn 404 no-store 实测法）：同挂载再补一个 /var/noda-static 测试树
+（sites/nearby/images/nearby/pool/ 放一个真文件），`-p 127.0.0.1:8182:81` 起容器，
+curl 必须带 `-H "Host: cdn.noda.co.nz"`（:81 默认块是 00-default-catchall，裸 IP
+Host 落 444）：200 池文件应带 `public, max-age=604800`、缺失文件 404 应带
+`Cache-Control: no-store` 且无 max-age、cdn/nearby/crawled/ 200 应保持 immutable。

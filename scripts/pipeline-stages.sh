@@ -1976,6 +1976,137 @@ EOF
     fi
     unset _purge_sep
 
+    # ---- nearby pool/ 前缀级补清（#784，2026-12-26）----
+    # 构建期生成、不入 git 的 nearby/web/public/images/nearby/pool（228 美食插画
+    # + 153 场景卡 + 153 分享图 + README）在 12-25 P1 事故里整目录短暂缺失，
+    # 404 被 cdn host 按 max-age=604800 缓存进边缘；基线表与 git diff 补清两路
+    # 都看不到它（冻结树，out/.noda-manifest 不含 images）。本段按池文件枚举
+    # 逐 URL 清，防「目录缺失重演边缘 7 天 404」。
+    if [ "$product" = "nearby" ]; then
+        _purge_nearby_pool_urls
+    fi
+
+    return 0
+}
+
+# ============================================
+# _nearby_pool_file_list - 枚举 nearby pool/ 相对路径清单（#784 共用件）
+# ============================================
+# 清单源优先级：
+#   ① 构建工作区本地冻结树副本（nearby/web/public/images/nearby/pool）——
+#     canonical 生成集（≈535 文件），与线上状态无关（线上缺失时它仍完整）；
+#   ② r4s live 清单（remote_exec find，同 images 清单门口径，只拉清单不拉字节）；
+#   ③ 双缺 → 空串（调用方按 D-09 跳过并告警，绝不阻塞部署）。
+# 输出: stdout（每行一条相对 pool/ 的路径，如 food-scene-restaurant-2.svg）
+# 判定阈值 100：池常态 535，<100 视为「枚举到了残树」不可信，转下一源。
+_nearby_pool_file_list()
+{
+    local apps_dir="${NODA_APPS_DIR:-$PROJECT_ROOT/noda-apps}"
+    local pool_local="$apps_dir/nearby/web/public/images/nearby/pool"
+    local _n=0 _list=""
+    # ⚠️ 本函数 stdout=数据（清单），log 一律 >&2——log.sh 走 stdout，不重定向
+    # 会被调用方的命令替换捕进清单（首测 151/150 判例）
+    if [ -d "$pool_local" ]; then
+        _list=$(cd "$pool_local" && find . -type f | sed 's|^\./||' | sort)
+        _n=$(printf '%s\n' "$_list" | grep -c . 2>/dev/null || true)
+        if [ "${_n:-0}" -ge 100 ]; then
+            printf '%s\n' "$_list"
+            return 0
+        fi
+        log_warn "pool 本地副本仅 ${_n:-0} 文件（<100，疑似残树）——转 r4s live 清单" >&2
+    fi
+    _list=$(remote_exec "cd $PROD_STATIC_ROOT/sites/nearby/images/nearby/pool && find . -type f" 120 2>/dev/null | sed 's|^\./||' | sort) || _list=""
+    _n=$(printf '%s\n' "$_list" | grep -c . 2>/dev/null || true)
+    if [ "${_n:-0}" -ge 100 ]; then
+        printf '%s\n' "$_list"
+        return 0
+    fi
+    log_warn "pool 清单双缺（本地 ${_n:-0} 文件 + r4s 拉取失败/空）——pool 清除跳过" >&2
+    return 0
+}
+
+# _purge_nearby_pool_urls - pool/ 枚举式前缀清除（#784；D-09/D-11 语义）
+# CF purge files 无前缀模式（Enterprise 才有 prefixes），按全量枚举逐 URL 清，
+# 30/批（单请求上限）分次 POST；URL 三形态覆盖双主机寻址（同一物理目录）：
+#   ① https://cdn.noda.co.nz/sites/nearby/images/nearby/pool/<f>     —— 7 天边缘
+#     缓存主放大面（事故面），排首位优先清；美食插画页面引用即裸地址无版本参数
+#   ② https://noda.co.nz/images/nearby/pool/<f>?v=<SCENE_ASSET_VERSION>
+#     —— apex 场景卡形态（scene-asset.ts ?v= 指纹；版本从源码 grep，缺失跳该形态）
+#   ③ https://noda.co.nz/images/nearby/pool/<f>                      —— apex og/
+#     分享图形态（裸地址；边缘按静态扩展名缓存、Browser Cache TTL 覆写浏览器侧）
+# 上限 1680（535×3）防失控；CF 凭据缺失/清单为空一律跳过不阻塞（与入口 URL
+# 清除同语义）。~56 请求 × ~0.3s，班内秒级成本。
+_purge_nearby_pool_urls()
+{
+    if [ -z "${CF_API_TOKEN:-}" ] || [ -z "${CF_ZONE_ID:-}" ]; then
+        log_warn "Cloudflare 凭据未配置，跳过 nearby pool 清除"
+        return 0
+    fi
+    local _pool_list
+    _pool_list=$(_nearby_pool_file_list)
+    if [ -z "$(printf '%s\n' "$_pool_list" | grep . 2>/dev/null)" ]; then
+        return 0
+    fi
+    # SCENE_ASSET_VERSION 从源码常量行 grep（`export const SCENE_ASSET_VERSION = 2;`）
+    local _scene_v=""
+    _scene_v=$(grep -E 'SCENE_ASSET_VERSION[[:space:]]*=[[:space:]]*[0-9]+' \
+        "${NODA_APPS_DIR:-$PROJECT_ROOT/noda-apps}/nearby/web/src/lib/scene-asset.ts" 2>/dev/null \
+        | grep -oE '[0-9]+' | head -1) || _scene_v=""
+    local _urls_file
+    _urls_file=$(mktemp /tmp/noda-pool-purge.XXXXXX)
+    while IFS= read -r f; do
+        [ -z "$f" ] && continue
+        printf 'https://cdn.noda.co.nz/sites/nearby/images/nearby/pool/%s\n' "$f"
+        [ -n "$_scene_v" ] && printf 'https://noda.co.nz/images/nearby/pool/%s?v=%s\n' "$f" "$_scene_v"
+        printf 'https://noda.co.nz/images/nearby/pool/%s\n' "$f"
+    done <<EOF | head -1680 >"$_urls_file"
+$_pool_list
+EOF
+    # POSIX 模式禁进程替换；head 截断在管道尾（超出上限按形态序保优先级）
+    local _total _sep _http_code
+    _total=$(grep -c . "$_urls_file" 2>/dev/null || echo 0)
+    if [ "${_total:-0}" -ge 1680 ]; then
+        log_warn "pool 清除 URL 达上限 1680，已截断（枚举异常膨胀？查池清单源）"
+    fi
+    log_info "pool 前缀级清除（#784）：${_total} URL（cdn 裸地址优先，apex ?v=${_scene_v:-skip}/裸地址随行）..."
+    # 30/请求（CF purge files 上限）——split 切批后逐批装配 POST
+    local _tmp_body
+    split -l 30 "$_urls_file" "${_urls_file}.chunk."
+    local _chunk _ok=0 _fail=0
+    local _chunk _ok=0 _fail=0
+    for _chunk in "${_urls_file}".chunk.*; do
+        [ -f "$_chunk" ] || continue
+        _tmp_body=$(mktemp)
+        {
+            printf '{"files":['
+            _sep=""
+            while IFS= read -r _url; do
+                [ -z "$_url" ] && continue
+                printf '%s"%s"' "$_sep" "$_url"
+                _sep=","
+            done <"$_chunk"
+            printf ']}'
+        } >"$_tmp_body"
+        _http_code=$(curl -s -o /dev/null -w '%{http_code}' \
+            -X POST "https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/purge_cache" \
+            -H "Authorization: Bearer ${CF_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d @"$_tmp_body" \
+            --connect-timeout 10 \
+            --max-time 30 2>/dev/null) || _http_code="000"
+        if [ "$_http_code" = "200" ]; then
+            _ok=$((_ok + 1))
+        else
+            _fail=$((_fail + 1))
+        fi
+        rm -f "$_tmp_body"
+    done
+    rm -f "$_urls_file" "${_urls_file}".chunk.* 2>/dev/null
+    if [ "${_fail:-0}" -eq 0 ]; then
+        log_success "pool 前缀级清除完成（#784）：${_ok} 批 × 30 URL"
+    else
+        log_error "pool 前缀级清除部分失败（${_fail}/${_ok}+${_fail} 批），不影响部署——残留负缓存由 404 no-store（#784 nginx）兜底不再放大"
+    fi
     return 0
 }
 
@@ -3081,20 +3212,31 @@ _publish_static_to_prod()
         # images 冻结回植（#742）：green 从 out 全量上传不含 images——mv2 后把
         # 回滚锚里的 images 子树一次元数据 rename 回植 live（零对象拷贝）。
         # 失败反向回滚（green 退回绿位、old 复位主前缀=旧版带图继续服务）。
-        if [ "$_mv1_done" = "1" ] && [ -n "$(_rc "$endpoint" "$s3a" "$s3s" lsf -R --files-only "$mv_old/images/" 2>/dev/null | head -1)" ]; then
-            if ! _weed_fs_mv "$mv_old/images" "$mv_main/images"; then
-                log_error "images 回植 mv 失败——反向回滚（主前缀=旧版带图）..."
-                if _weed_fs_mv "$mv_main" "/buckets/noda-static/sites/$product-green" \
-                    && _weed_fs_mv "$mv_old" "$mv_main"; then
-                    log_warn "已回滚（主前缀=旧版，images 完整）；绿桶保留待排查"
-                else
-                    log_error "反向回滚失败——立即人工：fs.mv $mv_old $mv_main"
+        # ⚠️ #784 判例注：lsf old/images 瞬断返回空会让本步静默跳过（原实现无
+        # else 分支零日志）——跳过必留日志，live 计数由下方 pool 守卫复核兜底。
+        if [ "$_mv1_done" = "1" ]; then
+            if [ -n "$(_rc "$endpoint" "$s3a" "$s3s" lsf -R --files-only "$mv_old/images/" 2>/dev/null | head -1)" ]; then
+                if ! _weed_fs_mv "$mv_old/images" "$mv_main/images"; then
+                    log_error "images 回植 mv 失败——反向回滚（主前缀=旧版带图）..."
+                    if _weed_fs_mv "$mv_main" "/buckets/noda-static/sites/$product-green" \
+                        && _weed_fs_mv "$mv_old" "$mv_main"; then
+                        log_warn "已回滚（主前缀=旧版，images 完整）；绿桶保留待排查"
+                    else
+                        log_error "反向回滚失败——立即人工：fs.mv $mv_old $mv_main"
+                    fi
+                    _publish_site_cleanup
+                    return 1
                 fi
-                _publish_site_cleanup
-                return 1
+                log_info "images 冻结回植完成（#742）：$mv_old/images → $mv_main/images"
+            else
+                log_warn "images 回植跳过：old 锚 images 列举为空（lsf 瞬断？）——pool 守卫将复核 live 计数（#784）"
             fi
-            log_info "images 冻结回植完成（#742）：$mv_old/images → $mv_main/images"
         fi
+        # pool 回补守卫（#784）：切换后池计数不足时从 -old 锚回补；仍不足班内红
+        _static_pool_replant_guard "$product" "s3" "$endpoint" "$s3a" "$s3s" || {
+            _publish_site_cleanup
+            return 1
+        }
         log_success "蓝绿切换完成（原子 rename，旧版保留于 $product-old 待夜间清理）"
 
         # 切换后哨兵确认（对账已在绿桶做过，这里只做单点兜底）
@@ -3632,6 +3774,113 @@ _static_images_filter_list()
     mv "$2.noimg" "$2" 2>/dev/null || true
 }
 
+# ============================================
+# _static_pool_replant_guard - nearby pool/ 切换后回补守卫（#784，2026-12-26）
+# ============================================
+# 池（sites/<p>/images/nearby/pool，构建期生成 ≈535 文件）是冻结树资产：
+# out/.noda-manifest 不含 images，蓝绿切换后 live 是否带池完全取决于切换路径
+# 是否把 images 带齐——
+#   fs 差量路径（cp -al 克隆 live→green）天然带池；
+#   fs 全量 rsync 兜底路径 --exclude=/images/ → 绿目录无池，mv2 后 live 裸奔
+#     （12-25 P1 事故形态：池缺 33 分钟才被人工发现，CDN 404 放大 7 天）；
+#   s3 路径 images 回植有静默跳过分支（lsf old/images 瞬断返回空 → 无日志跳过）。
+# 本守卫在切换成功后数 live 池文件数：≥POOL_MIN_FILES（默认 500，canonical
+# 535 留 6.5% 余量，env 可覆盖）即过；不足则从同产品 -old 回滚锚的池子树回补：
+#   live 池目录整体缺失 → mv rename 零拷贝回植（原子，目标不存在才 mv——
+#     不覆盖任何新鲜班次产物；池是冻结树非发布产物，「新鲜」概念不适用，
+#     rename 语义天然保证不覆盖）；
+#   live 池目录部分缺失 → cp -aln 硬链接补缺（-n 不覆盖已有文件；跨设备降级
+#     cp -an，再降级 cp -an 失败只告警交探测门兜底）。
+# 回补后仍 < 阈值 → log_error + 返回 1（班 FAILURE → 触发侧 TG 告警）；
+# 切换不回滚——站点主体已在服务，缺池要的是「班内红」而不是回到旧版。
+# 参数: $1=product $2=backend（fs|s3） $3=endpoint（s3 必填） $4=ak $5=sk
+# 返回: 0=池在位或回补后达标；1=回补后仍 < 阈值；非 nearby 恒 0
+POOL_MIN_FILES="${POOL_MIN_FILES:-500}"
+POOL_SUBTREE="images/nearby/pool"
+_static_pool_replant_guard()
+{
+    local product="$1" backend="$2" endpoint="${3:-}" ak="${4:-}" sk="${5:-}"
+    _static_images_frozen "$product" || return 0
+    local live_n old_n
+    if [ "$backend" = "fs" ]; then
+        local root="$PROD_STATIC_ROOT/sites"
+        live_n=$(remote_exec "find $root/$product/$POOL_SUBTREE -type f 2>/dev/null | wc -l" 120 2>/dev/null | tr -d '[:space:]') || live_n=0
+        [ -z "$live_n" ] && live_n=0
+        if [ "$live_n" -ge "$POOL_MIN_FILES" ]; then
+            log_info "pool 守卫（fs）：live 池 ${live_n} 文件 ≥ ${POOL_MIN_FILES}，在位（#784）"
+            return 0
+        fi
+        old_n=$(remote_exec "find $root/$product-old/$POOL_SUBTREE -type f 2>/dev/null | wc -l" 120 2>/dev/null | tr -d '[:space:]') || old_n=0
+        [ -z "$old_n" ] && old_n=0
+        if [ "${old_n:-0}" -eq 0 ]; then
+            log_error "pool 守卫（fs）：live 池仅 ${live_n} 且 -old 锚无池可回补（${old_n}）——池面失守且无自救源，班内红（#784）"
+            return 1
+        fi
+        log_warn "pool 守卫（fs）：live 池仅 ${live_n} < ${POOL_MIN_FILES}，从 -old 锚回补（${old_n} 文件，#784）..."
+        if [ "$live_n" -eq 0 ]; then
+            # 整池缺失：rename 回植（mv 目标不存在语义 = 零覆盖）
+            if remote_exec "mkdir -p $root/$product/images/nearby && mv $root/$product-old/$POOL_SUBTREE $root/$product/$POOL_SUBTREE"; then
+                log_success "pool 守卫（fs）：rename 回植完成（#784）"
+            else
+                log_error "pool 守卫（fs）：rename 回植失败——立即人工：ssh $R4S_HOST mv $root/$product-old/$POOL_SUBTREE $root/$product/$POOL_SUBTREE"
+                return 1
+            fi
+        else
+            # 部分缺失：硬链接补缺（-n 不覆盖已有）
+            if remote_exec "cp -aln $root/$product-old/$POOL_SUBTREE/. $root/$product/$POOL_SUBTREE/" \
+                || remote_exec "cp -an $root/$product-old/$POOL_SUBTREE/. $root/$product/$POOL_SUBTREE/"; then
+                log_success "pool 守卫（fs）：cp -aln 补缺完成（#784）"
+            else
+                log_error "pool 守卫（fs）：cp 补缺失败（-aln 与 -an 皆败）——池面不齐，交探测门红班（#784）"
+            fi
+        fi
+    else
+        # s3 后端（seaweedfs）：计数走 mc 平铺列举（#711/#712 判例：rclone 递归
+        # lsf 按目录分页会整子树漏报，对账/计数一律 mc）
+        local mc_alias="pool-guard-${product}"
+        mc alias set "$mc_alias" "$endpoint" "$ak" "$sk" >/dev/null 2>&1 || true
+        live_n=$(mc ls --recursive "$mc_alias/noda-static/sites/$product/$POOL_SUBTREE/" 2>/dev/null | wc -l | tr -d ' ')
+        mc alias remove "$mc_alias" >/dev/null 2>&1 || true
+        if [ "${live_n:-0}" -ge "$POOL_MIN_FILES" ]; then
+            log_info "pool 守卫（s3）：live 池 ${live_n} 文件 ≥ ${POOL_MIN_FILES}，在位（#784）"
+            return 0
+        fi
+        log_warn "pool 守卫（s3）：live 池仅 ${live_n:-0} < ${POOL_MIN_FILES}，从 -old 锚回补（#784）..."
+        if [ "${live_n:-0}" -eq 0 ]; then
+            # 整池缺失：fs.mv 元数据 rename（零对象拷贝，目标不存在=零覆盖）
+            if _weed_fs_mv "/buckets/noda-static/sites/$product-old/$POOL_SUBTREE" "/buckets/noda-static/sites/$product/$POOL_SUBTREE"; then
+                log_success "pool 守卫（s3）：fs.mv 回植完成（#784）"
+            else
+                log_error "pool 守卫（s3）：fs.mv 回植失败（old 锚无池？）——班内红（#784）"
+                return 1
+            fi
+        else
+            # 部分缺失：rclone copy 增量补缺（只补缺失/校和不齐对象，不清删除面）
+            if _rc "$endpoint" "$ak" "$sk" copy "SW:noda-static/sites/$product-old/$POOL_SUBTREE" "SW:noda-static/sites/$product/$POOL_SUBTREE/" >/dev/null 2>&1; then
+                log_success "pool 守卫（s3）：rclone copy 补缺完成（#784）"
+            else
+                log_error "pool 守卫（s3）：rclone copy 补缺失败——池面不齐，交探测门红班（#784）"
+            fi
+        fi
+    fi
+    # 回补后复核
+    if [ "$backend" = "fs" ]; then
+        live_n=$(remote_exec "find $PROD_STATIC_ROOT/sites/$product/$POOL_SUBTREE -type f 2>/dev/null | wc -l" 120 2>/dev/null | tr -d '[:space:]') || live_n=0
+    else
+        local mc_alias2="pool-guard2-${product}"
+        mc alias set "$mc_alias2" "$endpoint" "$ak" "$sk" >/dev/null 2>&1 || true
+        live_n=$(mc ls --recursive "$mc_alias2/noda-static/sites/$product/$POOL_SUBTREE/" 2>/dev/null | wc -l | tr -d ' ')
+        mc alias remove "$mc_alias2" >/dev/null 2>&1 || true
+    fi
+    [ -z "$live_n" ] && live_n=0
+    if [ "${live_n:-0}" -lt "$POOL_MIN_FILES" ]; then
+        log_error "pool 守卫：回补后 live 池 ${live_n:-0} 仍 < ${POOL_MIN_FILES}——班内红（#784）；排查池真源（nearby/web/public/images/nearby/pool → push-images 白名单外需专项通道）"
+        return 1
+    fi
+    log_success "pool 守卫通过：live 池 ${live_n:-0} 文件（#784）"
+    return 0
+}
+
 # _rsync_changed_parallel - 绿目录差量并行传输（noda-infra#50，2026-12-20）。
 # 历史单进程 rsync --files-from 逐文件推送实测 ~18 对象/秒（#2037：13,121 对象
 # 725s）——瓶颈是每文件串行往返（SSH RTT + delta 基线读 + 目标 SD/eMMC 逐文件
@@ -3992,6 +4241,11 @@ _publish_static_to_prod_fs()
     if ! _fs_switch_prod "$product"; then
         return 1
     fi
+
+    # pool 回补守卫（#784，2026-12-26）：cp -al 差量路径天然带池；全量 rsync
+    # 兜底（--exclude=/images/）切绿后 live 无池——12-25 P1 事故形态。班内
+    # 数池、不足即从 -old 锚 rename/cp 回补，仍不足红班（TG 经失败通道）
+    _static_pool_replant_guard "$product" "fs" || return 1
 
     # 切换后哨兵确认（对账已在绿目录做过，这里只做单点兜底）
     local sentinel="${STATIC_SENTINEL#out/}"
@@ -5200,10 +5454,79 @@ EOF
         rm -f "$gq_body"
     fi
 
+    # nearby pool/ 活性探测（#784，2026-12-26）：发版班自己把池打丢而不自知的
+    # 事故面封口——12-25 P1 里静态班蓝绿 mv 后池缺失 33 分钟无任何班内信号
+    # （三连败的 scene-asset 测试红被误诊为「CI 环境性失败」）。缺失即红 →
+    # 班 FAILURE → 触发侧 tg-notify.sh 走既有 TG 通道告警，无需新增通知面。
+    if [ "$product" = "nearby" ]; then
+        if ! pipeline_probe_nearby_pool; then
+            log_error "E2E 验证失败: nearby pool/ 活性探测（#784）"
+            all_ok="false"
+        fi
+    fi
+
     if [ "$all_ok" != "true" ]; then
         return 1
     fi
     log_success "产品 $product E2E 验证全部通过"
+}
+
+# ============================================
+# pipeline_probe_nearby_pool - nearby pool/ 发版后活性探测（#784，2026-12-26）
+# ============================================
+# 与 cards/default-news.webp 等入口清单同口径：公网链路 curl 实测 200。对池
+# 枚举清单做确定性抽样（步长取整，floor 12 / cap 20）+ 三类资产锚点各一
+# （美食插画 / 场景卡 / og 分享图）。探测地址带 cache-busting 参数直打源站
+# （裸 URL 受边缘 7 天缓存影响会假红/假绿；?cb= 新键必回源；#784 nginx 404
+# no-store 后新键负缓存也不会驻留）。全部 200 才过（源站纯静态文件服务，
+# 刚发布的树缺文件=事故信号，不设容忍阈值）；每 URL 至多 3 试，防瞬态。
+# 返回: 0=抽样全 200；1=任一非 200（含清单<100=池残树，直接判失败）
+pipeline_probe_nearby_pool()
+{
+    local pool_list sample
+    pool_list=$(_nearby_pool_file_list)
+    local total
+    total=$(printf '%s\n' "$pool_list" | grep -c . 2>/dev/null || true)
+    if [ "${total:-0}" -lt 100 ]; then
+        log_error "pool 活性探测：清单仅 ${total:-0} 文件（<100，池残树/缺失）——发版面异常，缺失即红（#784）"
+        return 1
+    fi
+    # 确定性抽样：步长 = max(1, total/cap)，从首元素起等距取；floor 12 由
+    # total≥100 保证（100/20=5 步长 → 20 个样本）
+    local step=$(( total / 20 ))
+    [ "$step" -lt 1 ] && step=1
+    sample=$(printf '%s\n' "$pool_list" | awk -v s="$step" 'NR % s == 1' | head -20)
+    # 三类资产锚点（族代表；缺失任一类即漏检一个事故面）
+    sample="${sample}
+food-scene-restaurant-2.svg
+scene-culture-auckland.svg
+og/scene-culture-auckland.png"
+    local cb url code try_i all_ok="true" probe_n=0
+    cb="$(date +%s)-${BUILD_NUMBER:-manual}"
+    while IFS= read -r f; do
+        [ -z "$f" ] && continue
+        probe_n=$((probe_n + 1))
+        url="https://cdn.noda.co.nz/sites/nearby/images/nearby/pool/${f}?cb=${cb}"
+        code="000"
+        for try_i in 1 2 3; do
+            code=$(curl -sk -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 20 "$url" 2>/dev/null || echo "000")
+            [ "$code" = "200" ] && break
+            sleep 2
+        done
+        if [ "$code" = "200" ]; then
+            log_success "pool 活性 [${probe_n}] 200: ${f}"
+        else
+            log_error "pool 活性失败（#784）: ${f} 最后 HTTP ${code}（源站 ${url}）"
+            all_ok="false"
+        fi
+    done <<EOF
+$sample
+EOF
+    if [ "$all_ok" != "true" ]; then
+        return 1
+    fi
+    log_success "pool 活性探测通过（#784）：${probe_n} 个抽样全 200（含 3 类资产锚点）"
+    return 0
 }
 
 # ============================================
