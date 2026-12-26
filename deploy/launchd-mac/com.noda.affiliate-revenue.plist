@@ -19,9 +19,12 @@
        --login --browser-channel chrome --headless false
        --user-data-dir ~/.noda/affiliate-crawler-profile（headed 落会话，
        persistent profile 路径 cookie 常驻不导出），此后本 job 全自动。
-       注：取数瓦片选择器尚 PROBE-PENDING（GYG 侧瓦片数据层事故 +
-       Viator 月报入口待钉），钉死前本 job 每日硬失败发 TG 告警=设计行为
-       （绝不猜数写脏数）。 -->
+       注：取数面已钉死（2026-12-27 泳道 P：Viator performance-trends
+       月窗交互链 + GYG Breakdown 瓦 CSV 导出路径——GYG 瓦片 DOM 因平台
+       数据层事故不可钉，CSV 路径比选胜出，比选结论/口径 caveat 详见
+       scripts/affiliate_revenue_sync.py GYG 常量注）。合并后 reload 本
+       plist 一次生效，每日班即自动落库 ops_metrics；失败仍=硬失败发
+       TG 告警（绝不猜数写脏数）。 -->
   <key>ProgramArguments</key>
   <array>
     <string>/bin/bash</string>
