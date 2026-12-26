@@ -82,6 +82,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import csv
 import hashlib
 import hmac
 import json
@@ -181,43 +182,56 @@ GYG_SESSION_URL_RE = (
     r"https://partner\.getyourguide\.com/"
     r"(?!en-us/login)(?![^?]*\?(?:[^#]*&)?code=)")
 
-# GYG Analytics（Looker）：仪表盘 URL + 瓦片容器/标题/值选择器 + 月份筛选器
-# PROBE-PENDING（--probe dump 候选后钉死；空串=同步硬失败）
+# GYG Analytics（Looker 393「General performance」）取数路径——2026-12-27
+# 泳道 P 钉死：CSV 导出路径（瓦片 DOM 路线判死，比选结论见下）。
 #
-# 2026-12-20 探针实证（钉路由/过滤器，数值侧仍 PENDING）：
-# - 门户数据页=partner.getyourguide.com/en-us/dashboard/overview，内嵌两个
-#   Looker iframe：dashboards/393（General performance：Report Date +
-#   Chart+Table View 两过滤 chip、Your next payout 瓦、Breakdown 表瓦）与
-#   dashboards/387（Activity performance：Date/Chart View/Tour* 过滤）
-# - Looker 过滤器全走 URL 参数且已实测生效：frame 导航到
-#   https://looker.getyourguide.com/embed/dashboards/393?Report+Date=1+month+
-#   ago+for+1+month&Chart+%2B+Table+View=Month&embed_domain=<portal>&sdk=2
-#   → chip 渲染「Report Date is in the last 1 complete month」（=上一完成月
-#   口径，与目标窗吻合）；embed_domain 须保持门户域（frame 内导航实测通过）
-# - 数值侧 PENDING 根因=GYG 侧数据层事故（2026-12-20 三轮复验）：393 全部
-#   KPI 瓦 inner_text 恒空（无 svg text、无 table 节点），payout 瓦自述
-#   「Current tech. issue, will be back soon」。瓦片数值恢复渲染后再跑
-#   --probe --frame-goto（探针已备 svg text+table dump）钉死瓦片选择器。
-#   备选线索：payout 瓦提示「see your monthly bill or refer to the booking
-#   report」、门户顶导航 Analytics 下拉（dump 未及展开）
-# - 复验 2026-12-20 12:29 NZDT（泳道17，第 4+ 次复验）：事故持续。过滤链
-#   再实证通过（chip「Report Date is in the last 1 complete month」=上月口径），
-#   Income/Bookings 瓦仍零渲染（无 svg text/无表行），payout 瓦 tech. issue
-#   原文未变。证据快照 scripts/tests/fixtures/gyg-reprobe-20261220.json。
-#   瓦片无渲染即无选择器可钉——本面=平台侧时间门，恢复后按上面流程续钉
-# - 复验 2026-12-21 08:09 NZDT（launchd 班次日实弹探针，第 5+ 次）：事故
-#   持续。headed 真 Chrome persistent profile 会话复用零登录直进门户，
-#   月过滤 chip「Report Date is in the last 1 complete month」照常渲染，
-#   393 仍只有 payout（tech. issue 原文未变）/payment info/Breakdown（空）/
-#   Need help 四瓦，Income/Bookings 瓦不在 DOM。证据截图 evidence/
-#   20261220T190938Z-probe-gyg.png
-GYG_ANALYTICS_URL = ""  # 例：https://partner-analyzer.getyourguide.com/some/dashboard/path
-GYG_TILE_SELECTOR = ""  # 瓦片容器（例：[data-testid="tile"]）
-GYG_TILE_TITLE_SELECTOR = ""  # 瓦片内标题元素
-GYG_TILE_VALUE_SELECTOR = ""  # 瓦片内数值元素
-GYG_TILE_INCOME_TITLE = "Income"  # 佣金瓦片标题（探针核对该词形）
-GYG_TILE_BOOKINGS_TITLE = "Bookings"  # 订单瓦片标题
-GYG_MONTH_FILTER_SELECTOR = ""  # 月份筛选器触发元素（Looker filter token）
+# 路径比选（2026-12-27 实弹探针 5 轮，evidence/20261226T18*.png）：
+# 1) 瓦片 DOM 路线：判死。GYG 平台数据层事故自 2026-12-20 起持续 7+ 天
+#    （12-20 泳道 17 第 4+ 次、12-21 第 5+ 次、12-27 本泳道第 6+ 次复验）：
+#    Income/Bookings KPI 瓦不在 DOM，payout 瓦「Current tech. issue」原文
+#    未变；12-27 发现 393 仪表构成有变（新现 Conversion rate/Potential
+#    income/Chart 瓦）但 Income 瓦仍缺席，且新瓦 inner_text 渲染时序不稳
+#    （同日两轮 dump 一次有描述文本一次全空、svg text=0）——无稳定选择器
+#    可钉。月过滤 chip「Report Date is in the last 1 complete month」三日均
+#    照常渲染=过滤机制稳定，坏的只是瓦片渲染层。
+# 2) CSV 导出路线：胜出。Looker embed 的查询层与渲染层解耦——瓦片渲染坏
+#    但查询返回真数据（12-27 实证：Breakdown 瓦 Download data → Format
+#    选 CSV → 下载成功，2026-11 合计行 Visitors=7/Bookings=0/Conversion
+#    0.00%/Potential income=0.00，与 Viator 11 月真零互洽）。仪表级
+#    Dashboard actions 的 Download 是整板 PDF 导出（12-27 实测）不可用；
+#    瓦级 Download data 才是数据 CSV。
+# 口径 caveat（诚实披露）：CSV 收入列词形=「Potential income」——Income
+# KPI 瓦事故缺席期平台唯一收入测度。零订单月（2026-11：Bookings=0）三信号
+# 互洽（Bookings=0 + Potential income=0.00 + 转化 0.00%）=真零可信；非零
+# 订单月该列是「本可赚得的佣金」投影口径，与实收佣金（payout 瓦/monthly
+# bill 口径）可能分叉——平台恢复 Income 瓦后应复钉真收入源（探针发现写回
+# 本注即可续）。
+# 交互链（钉死）：门户 overview 页 → 393 iframe goto 月窗 embed URL（chip
+# 回读核验月窗生效）→ Breakdown 瓦 Tile actions（a11y label 为
+# VisuallyHidden 节点，常规 Playwright click 被 overlay/sticky header 拦，
+# 走 JS evaluate 直点父级 button）→ 菜单 Download data → 对话框 Format
+# 自定义 select 点开选 CSV → Download → Playwright expect_download 落盘
+# evidence/ → 解析空日期 totals 行。
+GYG_ANALYTICS_URL = "https://partner.getyourguide.com/en-us/dashboard/overview"
+# 393 iframe 最终态 URL 判据（SSO 中转态 login/embed/%2F...%2F393 不命中）
+GYG_LOOKER_FRAME_RE = r"looker\.getyourguide\.com/embed/dashboards/393"
+# 月窗=Looker embed URL 参数（12-20/12-27 两日实证 chip 渲染「last 1
+# complete month」=上一完成月口径；embed_domain=门户域保持）。仅支持默认
+# 目标月（N=1 语义已实证）；更老月份的「N months ago」相对窗词形未实证
+# （N≥2 会变区间窗，「第 N 前个单月」词形未核实）——硬失败拒跑不猜窗。
+GYG_LOOKER_MONTH_PARAM = "1+month+ago+for+1+month"
+GYG_LOOKER_EMBED_TPL = (
+    "https://looker.getyourguide.com/embed/dashboards/393"
+    "?Report+Date={rel}&Chart+%2B+Table+View=Month"
+    "&embed_domain=partner.getyourguide.com&sdk=2")
+GYG_MONTH_CHIP_TEXT = "is in the last 1 complete month"  # 月窗生效回读判据
+# CSV 导出交互链词形（2026-12-27 实弹五轮全过；漂移=硬失败不猜）
+GYG_CSV_TILE_TITLE = "Breakdown"            # 目标表瓦（inner_text 含词）
+GYG_CSV_MENU_TEXT = "Download data"         # 瓦菜单下载项
+GYG_CSV_FORMAT_OPTION_TEXT = "CSV"          # 对话框格式选项（li 词形）
+GYG_CSV_CONFIRM_TEXT = "Download"           # 对话框确认钮（精确文本匹配）
+GYG_CSV_BOOKINGS_HEADER = "Bookings"        # CSV 列头（12-27 实证词形）
+GYG_CSV_INCOME_HEADER = "Potential income"  # CSV 列头（口径 caveat 见上）
 
 # Viator（登录后 SPA Dashboard：Gross Commission 瓦片 + 订单瓦片/报表）
 VIATOR_EMAIL_SELECTOR = 'input[name="email"]'
@@ -812,66 +826,228 @@ class PlatformFetch:
     bookings: int
 
 
-def _read_tiles(page, tile_sel: str, title_sel: str, value_sel: str,
-                wanted: dict[str, str], portal: str) -> dict[str, str]:
-    """按钉死选择器读瓦片（标题→值文本）。任一选择器未钉死或 wanted 标题
-    缺席=硬失败（不做模糊匹配兜底）。"""
-    if not (tile_sel and title_sel and value_sel):
-        raise ProbePending(
-            f"{portal} 瓦片选择器未钉死（PROBE-PENDING）——先跑 --probe 钉死并填常量")
-    page.wait_for_selector(tile_sel, timeout=NAV_TIMEOUT_MS)
-    found: dict[str, str] = {}
-    for tile in page.locator(tile_sel).all():
-        title_el = tile.locator(title_sel).first
-        if title_el.count() == 0:
-            continue
-        title = (title_el.inner_text() or "").strip()
-        target = wanted.get(title)
-        if target is None:
-            continue
-        value_el = tile.locator(value_sel).first
-        if value_el.count() == 0:
-            raise SyncError(f"{portal} 瓦片 {title!r} 找到但值元素缺失（选择器 {value_sel}）")
-        found[target] = (value_el.inner_text() or "").strip()
-    missing = [k for k in wanted if k not in found]
-    if missing:
-        raise SyncError(f"{portal} 瓦片缺失: {missing}（选择器漂移——硬失败不猜数）")
-    return found
+# Tile actions/菜单/对话框控件的 a11y 文本是 VisuallyHidden 节点（12-27 探针
+# 实证：常规 Playwright click 被 overlay/sticky header 拦截重试到超时）——
+# JS 直点含目标文本的元素，绕过命中测试。JS 与瓦片点击流程逐字对齐
+# 2026-12-27 08:15 探针 6 全链实证版（自有变体曾出现「菜单开但项不激活」
+# 竞态，探针原版三连发全过——细节差异不追，实证版即钉死版）。
+GYG_JS_CLICK_CONTAINS = """(txt) => {
+  const els = Array.from(document.querySelectorAll(
+    'button, [role="button"], [role="menuitem"], [role="option"], '
+    + '[role="listbox"] *, [role="radio"], a'));
+  const hit = els.find(e => (e.textContent || '').trim().includes(txt));
+  if (!hit) return 'NOT_FOUND';
+  hit.click();
+  return 'CLICKED: ' + hit.tagName + '::' + (hit.textContent || '').trim();
+}"""
+GYG_JS_CLICK_EXACT = """(txt) => {
+  const els = Array.from(document.querySelectorAll(
+    'button, [role="button"], [role="menuitem"], [role="option"], '
+    + '[role="listbox"] *, [role="radio"], a'));
+  const hit = els.find(e => (e.textContent || '').trim() === txt);
+  if (!hit) return 'NOT_FOUND';
+  hit.click();
+  return 'CLICKED: ' + hit.tagName;
+}"""
+# Breakdown 瓦定位→瓦内 Tile actions 钮直点（locator 迭代 + inner_text 匹配，
+# 与探针 6 版逐字同构）
+GYG_JS_TILE_ACTION_CLICK = """(title) => {
+  const tiles = Array.from(document.querySelectorAll(
+    '[class*="styles__StyledTile"]'));
+  const tile = tiles.find(t => (t.innerText || '').includes(title));
+  if (!tile) return 'TILE_NOT_FOUND';
+  const btn = Array.from(tile.querySelectorAll('button'))
+    .find(b => (b.textContent || '').includes('Tile actions'));
+  if (!btn) return 'BTN_NOT_FOUND';
+  btn.click();
+  return 'CLICKED';
+}"""
+
+
+def _gyg_looker_frame(page):
+    """等 393 iframe 到最终态 URL（SSO 中转 login/embed%2F...态不命中），
+    20s 轮询；超时带全部 frame URL 现场取证硬失败。"""
+    deadline = time.monotonic() + 20
+    while time.monotonic() < deadline:
+        for f in page.frames:
+            if re.search(GYG_LOOKER_FRAME_RE, f.url):
+                return f
+        page.wait_for_timeout(1_000)
+    found = [f.url[:120] for f in page.frames]
+    raise SyncError(
+        f"GYG 393 iframe 未就位（frames={found}）——门户 DOM 漂移硬失败")
+
+
+def _gyg_js_click(frame, js: str, text: str, what: str) -> None:
+    try:
+        res = frame.evaluate(js, text)
+    except Exception as exc:  # noqa: BLE001 — 现场取证后硬失败
+        raise SyncError(
+            f"GYG {what} JS 点击执行失败: {type(exc).__name__}: {exc}") from exc
+    if "NOT_FOUND" in str(res):
+        raise SyncError(
+            f"GYG {what} 未找到（text={text!r}）——词形漂移硬失败不猜")
+
+
+def parse_gyg_breakdown_csv(path: Path) -> tuple[float, int]:
+    """Breakdown CSV totals 行解析（2026-12-27 实证形）：
+    头行=列名（Date (Day/Week/Month),Visitors,Bookings,Conversion rate,
+    Potential income），数据行=逐日（可空格），末行=空日期 totals 行。
+    列按头名定位（防列序漂移）；列头漂移/totals 缺失/空 totals 格/负值=
+    硬失败不猜数。收入列词形 Potential income（口径 caveat 见常量注）。"""
+    with path.open(newline="", encoding="utf-8-sig") as fh:
+        rows = [r for r in csv.reader(fh) if r]
+    if len(rows) < 2:
+        raise SyncError(f"GYG CSV 行数不足: {path.name}（{len(rows)} 行）")
+    header = [h.strip() for h in rows[0]]
+    for want in (GYG_CSV_BOOKINGS_HEADER, GYG_CSV_INCOME_HEADER):
+        if want not in header:
+            raise SyncError(
+                f"GYG CSV 列头漂移: {want!r} 不在 {header[:8]}——硬失败不猜列")
+    i_book = header.index(GYG_CSV_BOOKINGS_HEADER)
+    i_inc = header.index(GYG_CSV_INCOME_HEADER)
+    need = max(i_book, i_inc)
+    totals = None
+    for r in rows[1:]:
+        if not r[0].strip() and len(r) > need:
+            totals = r
+            break
+    if totals is None:
+        raise SyncError(
+            "GYG CSV totals 行缺失（空日期行）——Looker 结构漂移，硬失败不猜数")
+    if not totals[i_book].strip() or not totals[i_inc].strip():
+        raise SyncError(
+            f"GYG totals 格为空（bookings={totals[i_book]!r} "
+            f"income={totals[i_inc]!r}）——语义不明不猜，先人工核 evidence CSV")
+    bookings = parse_count(totals[i_book])
+    commission = parse_money(totals[i_inc])
+    if commission < 0 or bookings < 0:
+        raise SyncError(
+            f"GYG totals 负值异常: commission={commission} "
+            f"bookings={bookings}——硬失败")
+    return commission, bookings
 
 
 def gyg_fetch(page, month: str) -> PlatformFetch:
-    """GYG Analytics（Looker）：月份窗核实/应用 → Income/Bookings 瓦片
-    （USD 口径）。
+    """GYG Analytics CSV 导出取数（USD 口径；2026-12-27 钉死，路径比选
+    结论/口径 caveat 见常量注）。
 
-    数据正确性优先：月份窗未核实前硬失败。探针确认两种态后钉死——
-    - 仪表默认窗=上一完成月：GYG_MONTH_FILTER_SELECTOR 钉为字面量
-      "DEFAULT_OK"（记录核实结论，读默认仪表）；
-    - 需要应用月筛选：钉实际选择器，并把应用月份的具体交互步骤补进
-      apply_month_filter（Looker 交互经 --probe 定步骤后硬编码）。"""
+    全链：门户 overview → 393 iframe goto 月窗 embed URL（chip 回读核验
+    月窗生效，未生效不读数）→ Breakdown 瓦 Tile actions → Download data
+    → 对话框 Format 选 CSV → Download → expect_download 落 evidence/ →
+    totals 行解析（Bookings / Potential income）。月窗仅支持默认目标月
+    （相对窗参数 N=1 已实证；更老月份硬失败不猜窗）。"""
     if not GYG_ANALYTICS_URL:
         raise ProbePending("GYG_ANALYTICS_URL 未钉死（PROBE-PENDING）——先跑 --probe")
+    if not GYG_MONTH_CHIP_TEXT:
+        raise ProbePending("GYG_MONTH_CHIP_TEXT 未钉死（月窗回读判据缺失）")
+    cur = last_completed_month()
+    if month != cur:
+        raise SyncError(
+            f"GYG Looker 相对月窗仅实证 N=1（{cur}）；目标月 {month} 的"
+            "「N months ago」词形未实证——硬失败不猜窗（老月补探后放开）")
     POLITE.wait()
     page.goto(GYG_ANALYTICS_URL, wait_until="domcontentloaded",
               timeout=NAV_TIMEOUT_MS)
-    if not GYG_MONTH_FILTER_SELECTOR:
-        raise ProbePending(
-            "GYG_MONTH_FILTER_SELECTOR 未钉死（PROBE-PENDING）——月份窗未经核实"
-            "不读数：默认窗=上月钉 DEFAULT_OK，需筛选则钉选择器+补 apply_month_filter")
-    if GYG_MONTH_FILTER_SELECTOR != "DEFAULT_OK":
-        apply_month_filter(page, month)
-    tiles = _read_tiles(
-        page, GYG_TILE_SELECTOR, GYG_TILE_TITLE_SELECTOR, GYG_TILE_VALUE_SELECTOR,
-        {GYG_TILE_INCOME_TITLE: "income", GYG_TILE_BOOKINGS_TITLE: "bookings"},
-        "GYG")
-    return PlatformFetch(commission=parse_money(tiles["income"]),
-                         bookings=parse_count(tiles["bookings"]))
-
-
-def apply_month_filter(page, month: str) -> None:
-    """Looker 月份筛选应用（PROBE-PENDING：交互步骤探针后硬编码）。"""
-    raise ProbePending(
-        "apply_month_filter 待探针补齐（Looker 筛选交互钉死后硬编码；"
-        f"目标月={month}）")
+    page.wait_for_timeout(12_000)  # 门户 SPA + Looker iframe 挂载/SSO
+    frame = _gyg_looker_frame(page)
+    POLITE.wait()
+    frame.goto(GYG_LOOKER_EMBED_TPL.format(rel=GYG_LOOKER_MONTH_PARAM),
+               wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
+    page.wait_for_timeout(15_000)  # Looker 数据渲染
+    body = " ".join((frame.locator("body").inner_text() or "").split())
+    if GYG_MONTH_CHIP_TEXT not in body:
+        raise SyncError(
+            f"GYG 月窗 chip 未回读出「{GYG_MONTH_CHIP_TEXT}」（frame url="
+            f"{frame.url[:120]}）——月窗未生效不读数")
+    # 瓦菜单 → Download data → 对话框挂载（轮询 8s；JS 合成点击偶发不触
+    # React 处理器——2026-12-27 dry-run 实证一次「点了但对话框不出」，
+    # 整链重试一次，Escape 复位后重开）
+    opened = False
+    last_res = ""
+    for attempt in (1, 2):
+        res = frame.evaluate(GYG_JS_TILE_ACTION_CLICK, GYG_CSV_TILE_TITLE)
+        if res != "CLICKED":
+            raise SyncError(
+                f"GYG {GYG_CSV_TILE_TITLE} 瓦 Tile actions 未点到（{res}）"
+                "——DOM 漂移硬失败")
+        page.wait_for_timeout(2_000)
+        _gyg_js_click(frame, GYG_JS_CLICK_CONTAINS, GYG_CSV_MENU_TEXT,
+                      "Download data 菜单项")
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            body = " ".join((frame.locator("body").inner_text()
+                             or "").split())
+            if "Add query metadata sheet" in body:  # 对话框独有文本
+                opened = True
+                break
+            page.wait_for_timeout(1_000)
+        if opened:
+            break
+        last_res = f"attempt{attempt}: 对话框未挂载"
+        page.keyboard.press("Escape")
+        page.wait_for_timeout(1_500)
+    if not opened:
+        raise SyncError(
+            f"GYG 下载对话框未挂载（Download data 后 8s×2；{last_res}）"
+            "——交互竞态硬失败")
+    log(f"GYG 下载对话框已挂载（attempt {attempt}）")
+    page.wait_for_timeout(500)
+    # 对话框 Format 自定义 select：点开。默认值形曾为「Excel Spreadsheet
+    # (Excel 2007 or later)」（12-27 探针实证），但平台会记忆尾次下载格式
+    # ——按「首个非 checkbox 可见 input」定位不钉值形；找不到则点「Format」
+    # 标签文本兜底（对话框挂载已由上文独有文本确认）。
+    try:
+        res = frame.evaluate(
+            """() => {
+              const inputs = Array.from(document.querySelectorAll('input'))
+                .filter(i => { const r = i.getBoundingClientRect();
+                               return r.width > 0 && r.height > 0; });
+              const el = inputs.find(i => i.type !== 'checkbox');
+              if (!el) return 'FORMAT_INPUT_NOT_FOUND';
+              el.click(); el.focus();
+              return 'CLICKED: ' + (el.value || '').slice(0, 40);
+            }""")
+        if res == "FORMAT_INPUT_NOT_FOUND":
+            res = frame.evaluate(GYG_JS_CLICK_EXACT, "Format")
+    except Exception as exc:  # noqa: BLE001
+        raise SyncError(
+            f"GYG Format 控件 JS 执行失败: {type(exc).__name__}: {exc}") from exc
+    if not str(res).startswith("CLICKED"):
+        shot(page, f"gyg-format-fail-{month}", EVIDENCE_DIR)
+        try:
+            body = " ".join((frame.locator("body").inner_text()
+                             or "").split())
+            inputs_dbg = frame.evaluate(
+                "() => Array.from(document.querySelectorAll('input'))"
+                ".map(i => (i.type || '?') + ':' +"
+                " (i.value || '').slice(0, 30) + ':w'"
+                "+ Math.round(i.getBoundingClientRect().width)"
+                ").join(' | ')")
+            log(f"FAIL 对话框现场: body={body[:400]!r} "
+                f"inputs={inputs_dbg!r}")
+        except Exception:  # noqa: BLE001 — 取证失败不掩盖原错
+            pass
+        raise SyncError(
+            f"GYG 下载对话框 Format 控件未点到（{res}）——词形漂移硬失败")
+    page.wait_for_timeout(2_000)
+    _gyg_js_click(frame, GYG_JS_CLICK_EXACT, GYG_CSV_FORMAT_OPTION_TEXT,
+                  "CSV 格式选项")
+    page.wait_for_timeout(1_500)
+    ensure_state_dir()
+    dest = EVIDENCE_DIR / f"gyg-breakdown-{month}.csv"
+    try:
+        with page.expect_download(timeout=45_000) as dl_info:
+            _gyg_js_click(frame, GYG_JS_CLICK_EXACT, GYG_CSV_CONFIRM_TEXT,
+                          "下载确认钮")
+        dl_info.value.save_as(str(dest))
+    except Exception as exc:  # noqa: BLE001 — 先取证再硬失败
+        shot(page, f"gyg-csv-fail-{month}", EVIDENCE_DIR)
+        raise SyncError(
+            f"GYG CSV 下载失败: {type(exc).__name__}: {exc}") from exc
+    log(f"GYG Breakdown CSV 已落证据: {dest}")
+    commission_usd, bookings = parse_gyg_breakdown_csv(dest)
+    return PlatformFetch(commission=commission_usd, bookings=bookings)
 
 
 def viator_select_month(page, month: str) -> None:

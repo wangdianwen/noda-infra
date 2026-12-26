@@ -378,6 +378,65 @@ expect_sync_error("两次全败=SyncError", mod.with_retry_once,
                   _always_fail, "测试交互")
 check("全败恰好两发", attempts["n"] == 4, f"attempts={attempts['n']}")
 
+# --------------------------------------- GYG Breakdown CSV 解析 ----
+# 2026-12-27 泳道 P：CSV 导出路径钉死后的解析面（列头按名定位 + 空日期
+# totals 行 + 真零样本；样本形=12-27 实弹下载 CSV 原文）。
+print("[parse_gyg_breakdown_csv]")
+import tempfile  # noqa: E402 — 线性测试脚本内联引入
+
+_SAMPLE = (
+    "Date (Day/Week/Month),Visitors,Bookings,Conversion rate,Potential income\n"
+    "2026-11-30,,,,\n"
+    "2026-11-29,,,,\n"
+    "2026-11-01,7,0,0.00%,0.00\n"
+    ",7,0,0.00%,0.00\n"
+)
+_p = Path(tempfile.mkdtemp()) / "gyg-sample.csv"
+_p.write_text(_SAMPLE, encoding="utf-8")
+c0, b0 = mod.parse_gyg_breakdown_csv(_p)
+check("真零样本 totals: commission=0.0", c0 == 0.0, f"got={c0}")
+check("真零样本 totals: bookings=0", b0 == 0, f"got={b0}")
+
+_SAMPLE2 = (
+    "Date (Day/Week/Month),Visitors,Bookings,Conversion rate,Potential income\n"
+    "2026-10-05,12,3,25.00%,90.50\n"
+    ",19,4,21.05%,120.75\n"
+)
+_p2 = Path(tempfile.mkdtemp()) / "gyg-sample2.csv"
+_p2.write_text(_SAMPLE2, encoding="utf-8")
+c2, b2 = mod.parse_gyg_breakdown_csv(_p2)
+check("非零样本 commission=120.75", c2 == 120.75, f"got={c2}")
+check("非零样本 bookings=4", b2 == 4, f"got={b2}")
+
+_p3 = Path(tempfile.mkdtemp()) / "gyg-bad.csv"
+_p3.write_text("Date,Visits,Orders\n,1,2\n", encoding="utf-8")
+expect_sync_error("列头漂移=硬失败", mod.parse_gyg_breakdown_csv, _p3)
+
+_p4 = Path(tempfile.mkdtemp()) / "gyg-nototals.csv"
+_p4.write_text(
+    "Date (Day/Week/Month),Visitors,Bookings,Conversion rate,Potential income\n"
+    "2026-11-01,7,0,0.00%,0.00\n", encoding="utf-8")
+expect_sync_error("totals 缺失=硬失败", mod.parse_gyg_breakdown_csv, _p4)
+
+_p5 = Path(tempfile.mkdtemp()) / "gyg-empty.csv"
+_p5.write_text(
+    "Date (Day/Week/Month),Visitors,Bookings,Conversion rate,Potential income\n"
+    "2026-11-01,,,,\n,,,,\n", encoding="utf-8")
+expect_sync_error("totals 空格=硬失败（语义不明不猜）",
+                  mod.parse_gyg_breakdown_csv, _p5)
+
+# ------------------------------------------- gyg_fetch 月窗守卫 ----
+# Looker 相对月窗仅实证 N=1（上一完成月）；更老月份硬失败不触浏览器。
+print("[gyg_fetch 月窗守卫]")
+expect_sync_error("非默认月=硬失败不猜窗", mod.gyg_fetch, None, "2025-01")
+check("embed 模板含 Report+Date 参数与 393 路由",
+      "Report+Date=" in mod.GYG_LOOKER_EMBED_TPL
+      and "dashboards/393" in mod.GYG_LOOKER_EMBED_TPL)
+check("月过滤参数=1 month ago for 1 month（上一完成月口径）",
+      mod.GYG_LOOKER_MONTH_PARAM == "1+month+ago+for+1+month")
+check("月窗生效回读判据已钉",
+      mod.GYG_MONTH_CHIP_TEXT == "is in the last 1 complete month")
+
 # ------------------------------------------------------------- 汇总 ----
 print(f"\n{PASS} passed, {len(FAIL)} failed")
 if FAIL:
