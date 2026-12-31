@@ -1974,12 +1974,58 @@ def run_probe_interact(creds: GyxCredentials | None, session: BrowserSession,
 
 
 def last_completed_month(now: datetime | None = None) -> str:
-    """上一完成月 YYYY-MM（UTC——adsense_revenue.go 同口径：08:05 NZST 调度
-    时刻 UTC 必已进新月，月首减一法元旦当月起即正确指向上月）。"""
+    """上一完成月 YYYY-MM（UTC——adsense_revenue.go 同口径）。
+
+    08:05 NZ 班执行时 UTC 仍在前一日（NZDT 19:05 / NZST 20:05），故每月
+    1 号（NZ 日历）本函数落 T-2：该目标月已被前月每日班同步覆盖（本班纯
+    重复），且 Viator「Last Month」预设按浏览器本地（NZ）日历已翻 T-1，
+    渲染区间必 mismatch——月界跳过闸（_month_boundary_skip_open，
+    noda-apps#862）据此静默跳过该班；2 号起 UTC 进新月、目标月切 T-1 照常。"""
     now = now or datetime.now(timezone.utc)
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
     prev = month_start - timedelta(days=1)
     return prev.strftime("%Y-%m")
+
+
+def ledger_target_month(ledger_day: str) -> str:
+    """同步闸记账日（NZ yyyy-mm-dd）班次的目标月：08:05 NZ 执行 = 前一日
+    19:05（NZDT）/ 20:05（NZST）UTC，两种偏移都仍落在 D-1——对 D-1 取
+    last_completed_month 即该班写入的目标月。解析失败返回空串（闸保守
+    放行不跳）。"""
+    try:
+        d = date.fromisoformat(ledger_day.strip())
+    except (ValueError, AttributeError, TypeError):
+        return ""
+    exec_utc = d - timedelta(days=1)
+    return last_completed_month(datetime(exec_utc.year, exec_utc.month,
+                                         exec_utc.day, 19, 5,
+                                         tzinfo=timezone.utc))
+
+
+def month_boundary_skip_decision(nz_today_str: str, month: str,
+                                 ledger_day: str) -> bool:
+    """月界跳过闸决策纯函数（单测锚点；2027-01-01 判例 noda-apps#862）。
+
+    NZ 每月 1 号班：目标月（UTC 锚）= T-2，已被前月每日成功班覆盖 = 纯重复
+    班，且 Viator「Last Month」预设（浏览器本地 NZ 日历）已翻 T-1 必
+    mismatch → 硬失败假警报。记账日班次的目标月 == 本班目标月（同月已被
+    覆盖）→ True 跳过；其余（非 1 号 / 无记账 / 记账不可解析 / 目标月不同
+    = 真缺数）→ False 照跑（真缺数时告警正当，绝不静默丢数据）。"""
+    try:
+        if date.fromisoformat(nz_today_str).day != 1:
+            return False
+    except ValueError:
+        return False
+    if not ledger_day:
+        return False
+    return ledger_target_month(ledger_day) == month
+
+
+def _month_boundary_skip_open(month: str) -> bool:
+    ledger = ""
+    if SYNC_GATE_FILE.is_file():
+        ledger = SYNC_GATE_FILE.read_text().strip()
+    return month_boundary_skip_decision(_nz_today(), month, ledger)
 
 
 # ------------------------------------------------- Viator 月窗交互逻辑 ----
@@ -2282,6 +2328,17 @@ def main() -> int:
         if not (args.login or args.probe or args.probe_interact or args.force) \
                 and not _sync_gate_open():
             return 0  # 一天最多一次闸：不启动浏览器直接退出
+        if (not (args.login or args.probe or args.probe_interact)
+                and not args.month and not args.force
+                and _month_boundary_skip_open(month)):
+            # 月界跳过闸（noda-apps#862，2027-01-01 判例）：插在一天一次闸后、
+            # 浏览器启动前——零页面动作、零 TG、记账终局防同日重跑
+            log(f"月界跳过闸：今日（{_nz_today()}，NZ 每月 1 号）目标月"
+                f"（UTC 锚）={month} 已由既有成功班覆盖，Viator「Last Month」"
+                "预设（浏览器本地日历）已翻新月必 mismatch——静默跳过本班"
+                "（--force/--month 可覆盖）")
+            _sync_gate_mark()
+            return 0
         from playwright.sync_api import sync_playwright
         creds: GyxCredentials | None = None
         if not (args.probe and not args.user_data_dir and not args.cdp_endpoint
