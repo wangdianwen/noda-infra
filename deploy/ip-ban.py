@@ -262,6 +262,19 @@ OAI-SearchBot 官方段渲染波（40.67.175.x + 20.169.77.x，单轮 6 出口�
   拉取 7 天，屡教不改升永封）。
 - 修复③（304 入证）：窗口统计补第 4 元 n304（与 persist 判据同源「真浏览器
   缓存校验回源铁证」）——缓存复验分钟（零生命周期信号）也享免疫。
+
+2027-01-01 封后验证假告警根治②（put_done 门控；2026-12-21 35.214.146.104 与
+2027-01-01 98.159.37.2/.191 两例同构复发，业主追问「都知道是假警报了为何不修」）：
+- 判例：封禁轮从扫描窗截止（=banned_at）到 CF PUT 完成有 ~30-45s 空档，期间
+  到达的洪水尾段落进下一轮 verify 窗口；skip_first 只跳过封禁轮本身，第一
+  计数轮照单全收 → TG 报「封禁未生效」。实锤对账（r4s）：PUT 完成后源站
+  零命中、最后命中分别在 PUT 前 37s/1s、verify 窗口命中数与告警数逐字吻合
+  （19/39）——封禁实际生效，告警全假。真代价是告警疲劳：真执行缺口出现时
+  会被当假警报划过。
+- 修复：CF 全 zone 同步成功后给本轮新封禁的 verify 条目补戳 put_done（PUT
+  完成时刻）；step_verification 计数轮要求窗口起点 ≥ put_done，跨档轮不计
+  不耗轮（观察窗语义=PUT 后 30 计数轮，不随跨档漂移）；PUT 失败不补戳 →
+  回落旧行为——此时「封禁未生效」是真阳性，恰是功能目的。
 """
 
 import ipaddress
@@ -2340,7 +2353,7 @@ def in_ranges(ip, cidrs):
     return in_nets(ip, [ipaddress.ip_network(c) for c in cidrs])
 
 
-def step_verification(verify, events, new_bans, log, bans=None):
+def step_verification(verify, events, new_bans, log, bans=None, since_epoch=None):
     """封禁后源站验证（2026-10-24 执行缺口判例的自动化）。
 
     新封禁 CIDR 进观察名单（首跳 skip_first 跳过当轮——当轮 events 还含封禁前
@@ -2350,6 +2363,11 @@ def step_verification(verify, events, new_bans, log, bans=None):
     2026-12-19 联动硬化：cidr 已不在 bans（手动清空黑名单/对账清退）即出
     观察窗——封禁都没了，「未生效」无从谈起，孤儿观察窗只产误报（判例：
     清空黑名单后 103.76.164.234 连环 TG 刷屏）。
+    2027-01-01 假告警根治②：条目带 put_done（PUT 完成时刻，CF 全 zone 同步
+    成功后由 stamp_verify_put_done 补戳）时，窗口起点（since_epoch）< put_done
+    的轮不计不耗轮——封禁轮扫描窗截止到 PUT 完成之间的洪水尾段落进下一轮
+    窗口误报「封禁未生效」（2026-12-21、2027-01-01 两例）。无 put_done 的
+    条目（PUT 失败未补戳/存量/老调用形态）回落旧行为——此时告警是真阳性。
     返回 (更新后 verify dict, 本轮告警列表)。
     """
     for cidr, _reason, _ttl in new_bans:
@@ -2364,6 +2382,10 @@ def step_verification(verify, events, new_bans, log, bans=None):
     alerts = []
     expired = []
     for cidr, v in verify.items():
+        put_done = v.get("put_done")
+        if put_done is not None and since_epoch is not None \
+                and since_epoch < put_done:
+            continue                     # 窗口与 PUT 空档重叠：不计不耗轮
         v["left"] -= 1
         if v.pop("skip_first", False):
             continue
@@ -2386,6 +2408,21 @@ def step_verification(verify, events, new_bans, log, bans=None):
         else:
             log("verify end: %s 观察窗干净，封禁生效" % cidr)
     return verify, alerts
+
+
+def stamp_verify_put_done(verify, new_bans, put_done):
+    """PUT 成功后给本轮新封禁的 verify 条目补戳完成时刻（纯函数，单测直接打）。
+
+    step_verification 在 CF PUT 之前调用（条目创建时 PUT 还没跑），put_done
+    只能在同步块全 zone 成功后补记；只打 new_bans 命中的条目，他条不动。
+    """
+    n = 0
+    for cidr, _reason, _ttl in new_bans:
+        e = verify.get(cidr)
+        if e is not None:
+            e["put_done"] = put_done
+            n += 1
+    return n
 
 
 def pick_eviction(bans):
@@ -3074,7 +3111,7 @@ def main():
     # ---- 封禁后源站验证（观察窗内被封 IP 仍现于源站=CF 执行缺口，TG 告警）----
     verify = state.get("verify") or {}
     verify, verify_alerts = step_verification(verify, events, new_bans, log,
-                                              bans=bans)
+                                              bans=bans, since_epoch=since)
     state["verify"] = verify
 
     # ---- 同步 CF 规则（多 zone：黑名单 + 机房 ASN 常驻规则同步到 ZONES 全部站点）----
@@ -3159,6 +3196,11 @@ def main():
     render_origin_blacklist(bans, permanent, log, state)  # 源站镜像层+永封
     if not unsynced:
         state["persist_listed"] = persist_hits   # 全 zone 同步成功才记账，失败下轮重试
+    if not unsynced and not DRY_RUN:
+        # 2027-01-01 假告警根治②：PUT 全 zone 成功才补戳——verify 计数从此
+        # 只认 PUT 完成时刻之后的窗口（stamp_verify_put_done/step_verification）；
+        # 失败轮不补戳，回落旧行为（告警真阳性）。
+        stamp_verify_put_done(state["verify"], new_bans, int(time.time()))
 
     # ---- 通知 ----
     for msg in guard_alerts:                    # #19/#20 守护告警（自带 ip-ban: 前缀）

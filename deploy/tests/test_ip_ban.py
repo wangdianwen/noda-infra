@@ -1167,6 +1167,65 @@ def test_verify_tolerates_legacy_state_without_key(ip_ban):
     assert verify == {} and alerts == []
 
 
+def test_verify_put_done_gates_straddling_round(ip_ban):
+    """2027-01-01 假告警根治：窗口起点 < put_done 的轮不计不耗轮——PUT 完成
+    前的洪水尾段落进下一轮窗口误报「封禁未生效」的判例（2026-12-21
+    35.214.146.104、2027-01-01 98.159.37.2/.191）不得再发生"""
+    logs = []
+    verify, _ = ip_ban.step_verification({}, [], [("9.9.9.9/32", "flood", 86400)],
+                                         logs.append)
+    ip_ban.stamp_verify_put_done(verify, [("9.9.9.9/32", "flood", 86400)],
+                                 put_done=1500)
+    # R1：窗口起点 1450 < put_done 1500，窗口里的命中全是 PUT 前尾段 → 不计
+    verify, alerts = ip_ban.step_verification(verify, [_ev("9.9.9.9")] * 19, [],
+                                              logs.append, since_epoch=1450)
+    assert alerts == [] and verify["9.9.9.9/32"]["hits"] == 0
+    assert verify["9.9.9.9/32"]["left"] == ip_ban.VERIFY_CYCLES    # 未耗轮
+    # R2：窗口起点 1510 ≥ put_done → 恢复正常计数
+    verify, alerts = ip_ban.step_verification(verify, [_ev("9.9.9.9")] * 3, [],
+                                              logs.append, since_epoch=1510)
+    assert len(alerts) == 1 and verify["9.9.9.9/32"]["hits"] == 3
+
+
+def test_verify_gated_rounds_dont_consume_window(ip_ban):
+    """跨档轮不耗观察窗：任意多轮跨档后，仍需 VERIFY_CYCLES 个完全过档的
+    计数轮才收窗（观察窗语义=PUT 后 30 轮，不随跨档漂移）"""
+    verify, _ = ip_ban.step_verification({}, [], [("9.9.9.9/32", "flood", 86400)],
+                                         lambda m: None)
+    ip_ban.stamp_verify_put_done(verify, [("9.9.9.9/32", "flood", 86400)], 1500)
+    for i in range(5):                       # 5 轮窗口全部与 PUT 空档重叠
+        verify, _ = ip_ban.step_verification(verify, [_ev("9.9.9.9")], [],
+                                             lambda m: None, since_epoch=1400 + i)
+    assert verify["9.9.9.9/32"]["hits"] == 0
+    for _ in range(ip_ban.VERIFY_CYCLES):    # 30 个完全过档轮（每轮带攻击事件）
+        verify, _ = ip_ban.step_verification(verify, [_ev("9.9.9.9")], [],
+                                             lambda m: None, since_epoch=2000)
+    assert "9.9.9.9/32" not in verify        # 满 30 计数轮照常收窗
+
+
+def test_verify_without_put_done_keeps_legacy_behavior(ip_ban):
+    """无 put_done（PUT 失败未补戳 / 存量条目 / 老调用形态）→ 旧行为不回归：
+    CF 没封上时源站继续命中，「封禁未生效」告警是真阳性，恰是功能目的"""
+    logs = []
+    verify, _ = ip_ban.step_verification({}, [], [("9.9.9.9/32", "flood", 86400)],
+                                         logs.append)
+    verify, alerts = ip_ban.step_verification(verify, [_ev("9.9.9.9")] * 5, [],
+                                              logs.append, since_epoch=1450)
+    assert len(alerts) == 1 and verify["9.9.9.9/32"]["hits"] == 5
+
+
+def test_stamp_verify_put_done(ip_ban):
+    """补戳只打本轮新封禁条目（put_done 落戳），他条不动、无条目不炸"""
+    verify, _ = ip_ban.step_verification({}, [], [("9.9.9.9/32", "flood", 86400)],
+                                         lambda m: None)
+    verify["203.0.113.0/24"] = {"left": 5, "hits": 1, "alerted": False}
+    n = ip_ban.stamp_verify_put_done(verify, [("9.9.9.9/32", "flood", 86400)], 1500)
+    assert n == 1
+    assert verify["9.9.9.9/32"]["put_done"] == 1500
+    assert "put_done" not in verify["203.0.113.0/24"]
+    assert ip_ban.stamp_verify_put_done({}, [("9.9.9.9/32", "flood", 86400)], 1) == 0
+
+
 def test_get_rules_tolerates_missing_entrypoint(ip_ban, monkeypatch):
     """shuotong.wang 首次同步时 custom phase 无 entrypoint ruleset(GET 404)
     → 返回空列表让 PUT 自动创建,不得抛异常卡死整轮同步"""
