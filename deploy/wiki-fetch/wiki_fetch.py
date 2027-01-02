@@ -50,9 +50,11 @@ Mac 版的同契约平移：管线只认两个接口，不变——
      无自动对账，任一侧改动必须同步另一侧。
      c. 按主机 robots 间隔（issue #712）：逐主机拉一次 https://{host}/robots.txt，
         解析对本工具最适用组的 Crawl-delay（具名组 noda-bot/noda-wiki 优先，否则
-        * 组），生效间隔 = max(HOST_GAP_SECONDS, Crawl-delay)——robots 只能放宽，
-        不能收紧；缺声明/取不到/异常值一律回退 HOST_GAP_SECONDS（CCC hub 60s、
-        CKAN 10s 即由此生效，AC①）。间隔来源逐主机落一行 robots-gap 日志、probe
+        * 组），生效间隔 = max(HOST_GAP_SECONDS, HOST_GAP_FLOORS[host], Crawl-delay)
+        ——robots 只能放宽，不能收紧；缺声明/取不到/异常值一律回退 HOST_GAP_SECONDS
+        （CCC hub 60s、CKAN 10s 即由此生效，AC①）；按主机实现下限见 HOST_GAP_FLOORS
+        （#863：Imperva 站 robots.txt 走 HTTP 通道是挑战壳、声明必取不到，台账
+        FetchGap 义务在此落地）。间隔来源逐主机落一行 robots-gap 日志、probe
         JSON 报 crawlDelay/gap 字段（AC② 可观测）。
 其余（同主机间隔 2s 下限、挑战即停、正文不落盘、401 即停、退出码、
 --dry-run/--probe 语义）与 Mac 版逐字一致。
@@ -91,6 +93,14 @@ HARD_LIMIT = 100
 # 同主机两次导航之间的最小间隔（验收 AC7：每主机间隔 ≥2s；#712 起为下限——
 # robots Crawl-delay 声明更大时按声明生效，见 HostGaps）
 HOST_GAP_SECONDS = 2.0
+# 按主机实现间隔下限表（#863）：noda-apps nearbydata/wikisources.go 的 FetchGap
+# 字段跨仓对账（同 UAMode 按主机表家法，任一侧改动必须同步另一侧）。用途：
+# Imperva 站 robots.txt 走 HTTP 通道是挑战壳（parse_crawl_delay 必取不到），
+# 生效间隔会回退 HOST_GAP_SECONDS——台账 FetchGap 义务在此以硬下限落地。
+# tenancy.govt.nz：robots 声明 Crawl-delay: 5 → 实现下限 10s（#863 纪律四件套①）。
+HOST_GAP_FLOORS: dict[str, float] = {
+    "tenancy.govt.nz": 10.0,
+}
 # robots Crawl-delay（issue #712）：本工具在 robots.txt 具名组里认领的身份 token
 # （replace 串与 robots 拉取自报都用 noda-bot；append 后缀是 noda-wiki）
 ROBOTS_UA_TOKENS = ("noda-bot", "noda-wiki")
@@ -617,11 +627,13 @@ def _fetch_robots_text(host: str, timeout: float = ROBOTS_TIMEOUT_SECONDS) -> st
 
 
 class HostGaps:
-    """逐主机生效间隔（#712 AC①）：max(HOST_GAP_SECONDS, robots Crawl-delay)。
+    """逐主机生效间隔（#712 AC①）：max(HOST_GAP_SECONDS, HOST_GAP_FLOORS[host],
+    robots Crawl-delay)。
 
     robots.txt 每主机拉一次（resolve 进程内缓存）；fetch=None = 不读 robots 的
-    退化位（单测/禁用语义，全部主机按缺省）。robots 只能放宽间隔、不能收紧——
-    声明小于缺省或缺声明时生效值就是 HOST_GAP_SECONDS。
+    退化位（单测/禁用语义，全部主机按缺省+下限表）。robots 只能放宽间隔、不能
+    收紧——声明小于缺省/下限或缺声明时生效值就是对应下限（#863 起 Imperva 站
+    的 FetchGap 义务由 HOST_GAP_FLOORS 承载）。
     """
 
     def __init__(
@@ -642,7 +654,8 @@ class HostGaps:
             if self._fetch is not None:
                 text = self._fetch(host, self.timeout)
                 delay = parse_crawl_delay(text) if text else None
-            self._cache[host] = (delay, max(self.base_gap, delay or 0.0))
+            floor = HOST_GAP_FLOORS.get(host, 0.0)
+            self._cache[host] = (delay, max(self.base_gap, floor, delay or 0.0))
         return self._cache[host]
 
     def gap_for(self, host: str) -> float:
