@@ -784,6 +784,28 @@ def test_robots_gap_takes_max_with_base_gap():
     assert crawl_delay == 60.0 and effective == 90.0
 
 
+def test_host_gap_floor_enforced_when_robots_is_challenge_shell():
+    """#863 按主机下限（FetchGap 跨仓对账）：tenancy 的 robots.txt 走 HTTP 通道是
+    Incapsula 挑战壳（取不到声明），实现下限 10s 仍强制生效——间隔义务由台账行
+    承载的形态在容器侧落地。"""
+    gaps = make_gaps({"tenancy.govt.nz": None})  # 挑战壳=robots 取不到语义
+    crawl_delay, effective = gaps.resolve("tenancy.govt.nz")
+    assert crawl_delay is None
+    assert effective == wf.HOST_GAP_FLOORS["tenancy.govt.nz"] == 10.0
+
+
+def test_host_gap_floor_is_floor_not_ceiling():
+    """#863 下限只收紧不放宽：robots 声明更小（5s）仍取下限 10s；声明更大（60s）
+    按声明生效（robots 只能放宽的 #712 语义不被下限破坏）。"""
+    smaller = make_gaps({"tenancy.govt.nz": "User-agent: *\nCrawl-delay: 5\n"})
+    assert smaller.resolve("tenancy.govt.nz")[1] == 10.0
+    larger = make_gaps({"tenancy.govt.nz": "User-agent: *\nCrawl-delay: 60\n"})
+    assert larger.resolve("tenancy.govt.nz")[1] == 60.0
+    # 无下限主机不受影响：robots 声明 5s 按声明放宽（#712 语义）
+    plain = make_gaps({"other.example": "User-agent: *\nCrawl-delay: 5\n"})
+    assert plain.resolve("other.example")[1] == 5.0
+
+
 def test_robots_gap_fetches_once_per_host():
     """robots.txt 每主机只拉一次（进程内缓存）：多页同主机不重复请求。"""
     calls: list[str] = []
